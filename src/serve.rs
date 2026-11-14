@@ -122,10 +122,10 @@ where
     if control.is_cancelled() {
         return Ok(());
     }
+    let output_root = output::resolve_prospective(&options.build.output)?;
     let protected_inputs =
-        ProtectedInputPolicy::new(options.build.output.clone(), options.assets.as_deref())?;
+        ProtectedInputPolicy::from_output_root(output_root, options.assets.as_deref())?;
     let mut output = OutputSession::open(
-        &options.build.output,
         &options.build,
         options.assets.as_deref(),
         &options.generation,
@@ -382,7 +382,6 @@ where
         on_event,
     } = session;
     let mut last_good = initial_good;
-    let mut retained_attempt = crate::input::InputDeclarations::default();
     let mut observed = declarations.clone();
     let mut follow_up = FollowUpIntent::new(initial_follow_up);
     let mut next_reconcile = Instant::now() + Duration::from_millis(200);
@@ -407,12 +406,11 @@ where
         let force_reconcile = dirty_overflow.swap(false, Ordering::AcqRel);
         let mut changed = follow_up.required(false);
         if options.watch && (force_reconcile || Instant::now() >= next_reconcile) {
-            let current = refresh_inputs_retaining(
+            let current = refresh_inputs(
                 &options.build,
                 options.assets.as_deref(),
                 &options.generation,
                 &last_good,
-                &retained_attempt,
                 protected_inputs,
             )?;
             if control.is_cancelled() {
@@ -437,12 +435,11 @@ where
             match event_rx.recv_timeout(timeout) {
                 Ok(WatchMessage::Error(error)) => {
                     if expected_watch_race(&error) {
-                        let current = refresh_inputs_retaining(
+                        let current = refresh_inputs(
                             &options.build,
                             options.assets.as_deref(),
                             &options.generation,
                             &last_good,
-                            &retained_attempt,
                             protected_inputs,
                         )?;
                         if control.is_cancelled() {
@@ -465,12 +462,11 @@ where
                     if !event_is_relevant(&event, declarations) {
                         continue;
                     }
-                    let current = refresh_inputs_retaining(
+                    let current = refresh_inputs(
                         &options.build,
                         options.assets.as_deref(),
                         &options.generation,
                         &last_good,
-                        &retained_attempt,
                         protected_inputs,
                     )?;
                     if control.is_cancelled() {
@@ -484,12 +480,11 @@ where
                     *declarations = current;
                 }
                 Ok(WatchMessage::Rescan) => {
-                    let current = refresh_inputs_retaining(
+                    let current = refresh_inputs(
                         &options.build,
                         options.assets.as_deref(),
                         &options.generation,
                         &last_good,
-                        &retained_attempt,
                         protected_inputs,
                     )?;
                     if control.is_cancelled() {
@@ -520,12 +515,11 @@ where
         let debounce_deadline = Instant::now() + Duration::from_millis(200);
         while !control.is_cancelled() && Instant::now() < debounce_deadline {
             if options.watch && Instant::now() >= next_reconcile {
-                let current = refresh_inputs_retaining(
+                let current = refresh_inputs(
                     &options.build,
                     options.assets.as_deref(),
                     &options.generation,
                     &last_good,
-                    &retained_attempt,
                     protected_inputs,
                 )?;
                 if control.is_cancelled() {
@@ -546,12 +540,11 @@ where
             match event_rx.recv_timeout(wait) {
                 Ok(WatchMessage::Error(error)) => {
                     if expected_watch_race(&error) {
-                        let current = refresh_inputs_retaining(
+                        let current = refresh_inputs(
                             &options.build,
                             options.assets.as_deref(),
                             &options.generation,
                             &last_good,
-                            &retained_attempt,
                             protected_inputs,
                         )?;
                         if control.is_cancelled() {
@@ -571,12 +564,11 @@ where
                     }
                 }
                 Ok(WatchMessage::Event(event)) if event_is_relevant(&event, declarations) => {
-                    let current = refresh_inputs_retaining(
+                    let current = refresh_inputs(
                         &options.build,
                         options.assets.as_deref(),
                         &options.generation,
                         &last_good,
-                        &retained_attempt,
                         protected_inputs,
                     )?;
                     if control.is_cancelled() {
@@ -590,12 +582,11 @@ where
                     *declarations = current;
                 }
                 Ok(WatchMessage::Rescan) => {
-                    let current = refresh_inputs_retaining(
+                    let current = refresh_inputs(
                         &options.build,
                         options.assets.as_deref(),
                         &options.generation,
                         &last_good,
-                        &retained_attempt,
                         protected_inputs,
                     )?;
                     if control.is_cancelled() {
@@ -624,12 +615,11 @@ where
             continue;
         }
 
-        let attempt_graph = refresh_inputs_retaining(
+        let attempt_graph = refresh_inputs(
             &options.build,
             options.assets.as_deref(),
             &options.generation,
             &last_good,
-            &retained_attempt,
             protected_inputs,
         )?;
         if control.is_cancelled() {
@@ -670,17 +660,15 @@ where
                 .prune(&pinned_generation_ids(generations))?;
             break;
         }
-        let build_scope = retained_attempt.union(&attempt_graph.latest);
-        let after_build = refresh_inputs_retaining(
+        let after_build = refresh_inputs(
             &options.build,
             options.assets.as_deref(),
             &options.generation,
             &last_good,
-            &build_scope,
             protected_inputs,
         )?;
         let changed_during_build = measurement_changed(&attempt_graph, &after_build);
-        follow_up.adopt_measurement(&mut observed, after_build.clone());
+        follow_up.adopt_measurement(&mut observed, after_build.clone(), &BTreeSet::new());
         if control.is_cancelled() {
             lifetime
                 .output
@@ -702,8 +690,12 @@ where
                     break;
                 }
                 let stable_scope = attempt_graph.latest.union(&after_build.latest);
+                let stable_keys = declaration_request_keys(&stable_scope);
+                let retired = declaration_request_keys(&last_good)
+                    .difference(&stable_keys)
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
                 let stabilized = materialize_input_graph(
-                    &options.build,
                     protected_inputs,
                     stable_scope,
                     after_build.latest.clone(),
@@ -719,9 +711,8 @@ where
                         .prune(&pinned_generation_ids(generations))?;
                     break;
                 }
-                follow_up.adopt_measurement(&mut observed, stabilized.clone());
+                follow_up.adopt_measurement(&mut observed, stabilized.clone(), &retired);
                 last_good = attempt_graph.latest.clone();
-                retained_attempt = after_build.latest.clone();
                 *declarations = stabilized;
                 lifetime
                     .output
@@ -766,17 +757,14 @@ where
                     .record_failure(&directory.id)?;
                 // Advance to the post-failure filesystem state so an unchanged
                 // invalid author input does not trigger repeated builds.
-                let failure_scope = build_scope.union(&after_build.latest);
-                let latest = refresh_inputs_retaining(
+                let latest = refresh_inputs(
                     &options.build,
                     options.assets.as_deref(),
                     &options.generation,
                     &last_good,
-                    &failure_scope,
                     protected_inputs,
                 )?;
-                follow_up.adopt_measurement(&mut observed, latest.clone());
-                retained_attempt = failure_scope.union(&latest.latest);
+                follow_up.adopt_measurement(&mut observed, latest.clone(), &BTreeSet::new());
                 *declarations = latest;
                 lifetime.update_watches(&declarations.watch_dirs)?;
                 if control.is_cancelled() {
@@ -824,48 +812,60 @@ impl FollowUpIntent {
     /// Adopt one complete production measurement without losing a change that
     /// appeared between the prior and current baseline. The pending bit remains
     /// set until `begin_attempt` consumes it.
-    fn adopt_measurement(&mut self, previous: &mut InputGraph, current: InputGraph) {
-        self.pending |= measurement_changed(previous, &current);
+    fn adopt_measurement(
+        &mut self,
+        previous: &mut InputGraph,
+        current: InputGraph,
+        retired: &BTreeSet<RequestKey>,
+    ) {
+        let projected = project_measurements(&previous.measurements, retired);
+        self.pending |= projected != current.measurements;
         *previous = current;
     }
 }
 
-/// Compare observations only over the current effective projection. Removed
-/// declarations may retire after success; retained nodes, new declarations,
-/// discovery errors, and membership beneath a still-selected asset root remain
-/// visible to the comparison.
+fn project_measurements(
+    measurements: &BTreeMap<RequestKey, RequestMeasurement>,
+    retired: &BTreeSet<RequestKey>,
+) -> BTreeMap<RequestKey, RequestMeasurement> {
+    measurements
+        .iter()
+        .filter(|(key, _)| !retired.contains(*key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 fn measurement_changed(previous: &InputGraph, current: &InputGraph) -> bool {
-    if current
-        .files
+    previous.measurements != current.measurements
+}
+
+fn declaration_request_keys(
+    declarations: &crate::input::InputDeclarations,
+) -> BTreeSet<RequestKey> {
+    let mut keys = declarations
+        .allowed
         .iter()
-        .any(|path| previous.observation.nodes.get(path) != current.observation.nodes.get(path))
-    {
-        return true;
-    }
-    if current
-        .discovery_errors
-        .iter()
-        .any(|(path, error)| previous.discovery_errors.get(path) != Some(error))
-    {
-        return true;
-    }
-    current
-        .asset_roots
-        .iter()
-        .filter(|root| previous.asset_roots.contains(root))
-        .any(|root| {
-            let previous_members = previous
-                .files
-                .iter()
-                .filter(|path| path.starts_with(root))
-                .collect::<BTreeSet<_>>();
-            let current_members = current
-                .files
-                .iter()
-                .filter(|path| path.starts_with(root))
-                .collect::<BTreeSet<_>>();
-            previous_members != current_members
-        })
+        .map(|path| RequestKey::Allowed(path.clone()))
+        .collect::<BTreeSet<_>>();
+    keys.extend(
+        declarations
+            .errors
+            .keys()
+            .map(|path| RequestKey::Allowed(path.clone())),
+    );
+    keys.extend(
+        declarations
+            .confined
+            .iter()
+            .map(|input| RequestKey::Confined(input.clone())),
+    );
+    keys.extend(
+        declarations
+            .asset_roots
+            .iter()
+            .map(|path| RequestKey::Assets(path.clone())),
+    );
+    keys
 }
 
 struct ServiceLifetime {
@@ -991,7 +991,13 @@ fn build_generation_in(
         let bound_assets = protected_inputs
             .assets_root()
             .ok_or_else(|| Error::Invalid("preview assets authority is unavailable".into()))?;
-        copy_assets(bound_assets, &report.served_dir, &options.build.output)?;
+        copy_assets(
+            assets,
+            bound_assets,
+            &report.served_dir,
+            protected_inputs.output_root(),
+            protected_inputs,
+        )?;
     }
     let entry_route = generated_entry_route(&report.source_dir)?;
     let served_metadata = fs::symlink_metadata(&report.served_dir)
@@ -1037,14 +1043,22 @@ fn generated_entry_route(source: &Path) -> Result<String, Error> {
         .unwrap_or_else(|| "/search/".into()))
 }
 
-fn copy_assets(source: &Path, served: &Path, output_root: &Path) -> Result<(), Error> {
+fn copy_assets(
+    logical_source: &Path,
+    bound_source: &Path,
+    served: &Path,
+    output_root: &Path,
+    protected_inputs: &ProtectedInputPolicy,
+) -> Result<(), Error> {
+    protected_inputs.check_asset_root(logical_source)?;
+    let source = bound_source;
     let meta = fs::symlink_metadata(source).map_err(|e| Error::read(source, e))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(Error::Invalid(
             "preview assets must be a real directory".into(),
         ));
     }
-    output::validate_asset_output_boundary(output_root, source)?;
+    output::validate_asset_output_boundary(output_root, logical_source)?;
     for entry in fs::read_dir(served).map_err(|error| Error::read(served, error))? {
         let entry = entry.map_err(|error| Error::read(served, error))?;
         let name = entry.file_name();
@@ -1425,8 +1439,22 @@ struct InputGraph {
     files: BTreeSet<PathBuf>,
     no_follow: BTreeSet<PathBuf>,
     asset_roots: Vec<PathBuf>,
+    measurements: BTreeMap<RequestKey, RequestMeasurement>,
     observation: Observation,
     discovery_errors: BTreeMap<PathBuf, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum RequestKey {
+    Allowed(PathBuf),
+    Confined(crate::input::ConfinedInput),
+    Assets(PathBuf),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RequestMeasurement {
+    nodes: BTreeMap<PathBuf, NodeState>,
+    errors: BTreeMap<PathBuf, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1469,7 +1497,7 @@ fn register_inputs(
     protected_inputs: &ProtectedInputPolicy,
 ) -> Result<InputGraph, Error> {
     let declarations = discover_input_declarations(build, assets, generation, protected_inputs)?;
-    materialize_input_graph(build, protected_inputs, declarations.clone(), declarations)
+    materialize_input_graph(protected_inputs, declarations.clone(), declarations)
 }
 
 fn refresh_inputs(
@@ -1479,27 +1507,9 @@ fn refresh_inputs(
     last_good: &crate::input::InputDeclarations,
     protected_inputs: &ProtectedInputPolicy,
 ) -> Result<InputGraph, Error> {
-    refresh_inputs_retaining(
-        build,
-        assets,
-        generation,
-        last_good,
-        &Default::default(),
-        protected_inputs,
-    )
-}
-
-fn refresh_inputs_retaining(
-    build: &BuildOptions,
-    assets: Option<&Path>,
-    generation: &GenerationOptions,
-    last_good: &crate::input::InputDeclarations,
-    retained: &crate::input::InputDeclarations,
-    protected_inputs: &ProtectedInputPolicy,
-) -> Result<InputGraph, Error> {
     let latest = discover_input_declarations(build, assets, generation, protected_inputs)?;
-    let scope = last_good.union(retained).union(&latest);
-    materialize_input_graph(build, protected_inputs, scope, latest)
+    let scope = last_good.union(&latest);
+    materialize_input_graph(protected_inputs, scope, latest)
 }
 
 fn discover_input_declarations(
@@ -1578,99 +1588,201 @@ fn discover_input_declarations(
 }
 
 fn materialize_input_graph(
-    build: &BuildOptions,
     protected_inputs: &ProtectedInputPolicy,
     scope: crate::input::InputDeclarations,
     latest: crate::input::InputDeclarations,
 ) -> Result<InputGraph, Error> {
+    let scope = normalize_declarations(scope)?;
+    let latest = normalize_declarations(latest)?;
+    let current_errors = latest.errors.clone();
     let mut graph = InputGraph {
         scope: scope.clone(),
         latest,
         ..InputGraph::default()
     };
-    graph.discovery_errors.extend(scope.errors.clone());
-    for path in &scope.allowed {
-        let path = absolute(path)?;
+    let mut hash_cache = BTreeMap::new();
+    let mut errors_by_owner = current_errors;
+    let mut allowed_paths = scope.allowed.clone();
+    allowed_paths.extend(errors_by_owner.keys().cloned());
+    for path in allowed_paths {
+        let mut contribution = InputGraph::default();
+        let errors = errors_by_owner
+            .remove(&path)
+            .map(|error| BTreeMap::from([(path.clone(), error)]))
+            .unwrap_or_default();
+        contribution.discovery_errors.extend(errors.clone());
         if let Err(error) = protected_inputs.check_allowed(&path, "preview input") {
-            graph
+            contribution
                 .discovery_errors
                 .insert(path.clone(), error.to_string());
             if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-                graph.files.insert(path.clone());
-                graph.no_follow.insert(path.clone());
-                add_trusted_parent_watch(&mut graph, &path);
+                contribution.files.insert(path.clone());
+                contribution.no_follow.insert(path.clone());
+                add_trusted_parent_watch(&mut contribution, &path);
             }
-            continue;
+        } else {
+            add_declared_path(&mut contribution, &path)?;
         }
-        add_declared_path(&mut graph, &path)?;
+        merge_request_contribution(
+            &mut graph,
+            RequestKey::Allowed(path),
+            contribution,
+            errors,
+            &mut hash_cache,
+        );
     }
-    for input in &scope.confined {
-        if let Err(error) =
-            protected_inputs.check_confined(&input.root, &input.relative, "confined preview input")
-        {
-            let path = input.root.join(&input.relative);
-            graph.discovery_errors.insert(path, error.to_string());
-            continue;
+    for normalized in &scope.confined {
+        let mut contribution = InputGraph::default();
+        if let Err(error) = protected_inputs.check_confined(
+            &normalized.root,
+            &normalized.relative,
+            "confined preview input",
+        ) {
+            let path = normalized.root.join(&normalized.relative);
+            contribution
+                .discovery_errors
+                .insert(path, error.to_string());
+        } else {
+            add_confined_declared_path(&mut contribution, &normalized.root, &normalized.relative)?;
         }
-        add_confined_declared_path(&mut graph, &input.root, &input.relative)?;
+        merge_request_contribution(
+            &mut graph,
+            RequestKey::Confined(normalized.clone()),
+            contribution,
+            BTreeMap::new(),
+            &mut hash_cache,
+        );
     }
     for root in &scope.asset_roots {
-        graph.asset_roots.push(root.clone());
+        let mut contribution = InputGraph::default();
+        contribution.asset_roots.push(root.clone());
         match protected_inputs.check_asset_root(root) {
             Ok(()) => match fs::symlink_metadata(root) {
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                    match output::validate_asset_output_boundary(&build.output, root) {
-                        Ok(()) => collect_asset_tree(&mut graph, root),
+                    match output::validate_asset_output_boundary(
+                        protected_inputs.output_root(),
+                        root,
+                    ) {
+                        Ok(()) => collect_asset_tree(&mut contribution, root),
                         Err(error) => {
-                            graph
+                            contribution
                                 .discovery_errors
                                 .insert(root.clone(), error.to_string());
-                            add_trusted_parent_watch(&mut graph, root);
+                            add_trusted_parent_watch(&mut contribution, root);
                         }
                     }
                 }
-                _ => collect_asset_tree(&mut graph, root),
+                _ => {
+                    contribution.discovery_errors.insert(
+                        root.clone(),
+                        "preview assets must remain a real directory".into(),
+                    );
+                    let anchor = protected_inputs
+                        .rejected_asset_anchor(root)
+                        .unwrap_or_else(|_| root.clone());
+                    add_opaque_asset_root(&mut contribution, &anchor);
+                }
             },
             Err(error) => {
-                graph
+                contribution
                     .discovery_errors
                     .insert(root.clone(), error.to_string());
-                add_opaque_asset_root(
-                    &mut graph,
-                    root,
-                    protected_inputs.assets_root().unwrap_or(root),
-                );
+                let anchor = protected_inputs
+                    .rejected_asset_anchor(root)
+                    .unwrap_or_else(|_| root.clone());
+                add_opaque_asset_root(&mut contribution, &anchor);
             }
         }
+        merge_request_contribution(
+            &mut graph,
+            RequestKey::Assets(root.clone()),
+            contribution,
+            BTreeMap::new(),
+            &mut hash_cache,
+        );
     }
-    graph.observation = observe_graph_with_no_follow(&graph.files, &graph.no_follow);
+    graph.observation = Observation {
+        nodes: graph
+            .measurements
+            .values()
+            .flat_map(|measurement| {
+                measurement
+                    .nodes
+                    .iter()
+                    .map(|(path, node)| (path.clone(), node.clone()))
+            })
+            .collect(),
+        discovery_errors: BTreeMap::new(),
+    };
     graph.observation.discovery_errors = graph.discovery_errors.clone();
     Ok(graph)
+}
+
+fn normalize_declarations(
+    declarations: crate::input::InputDeclarations,
+) -> Result<crate::input::InputDeclarations, Error> {
+    Ok(crate::input::InputDeclarations {
+        allowed: declarations
+            .allowed
+            .iter()
+            .map(|path| absolute(path))
+            .collect::<Result<_, _>>()?,
+        confined: declarations
+            .confined
+            .iter()
+            .map(|input| {
+                Ok(crate::input::ConfinedInput {
+                    root: absolute(&input.root)?,
+                    relative: input.relative.clone(),
+                })
+            })
+            .collect::<Result<_, Error>>()?,
+        asset_roots: declarations
+            .asset_roots
+            .iter()
+            .map(|path| absolute(path))
+            .collect::<Result<_, _>>()?,
+        errors: declarations
+            .errors
+            .iter()
+            .map(|(path, error)| Ok((absolute(path)?, error.clone())))
+            .collect::<Result<_, Error>>()?,
+    })
+}
+
+fn merge_request_contribution(
+    graph: &mut InputGraph,
+    key: RequestKey,
+    mut contribution: InputGraph,
+    mut errors: BTreeMap<PathBuf, String>,
+    hash_cache: &mut BTreeMap<PathBuf, Result<[u8; 32], String>>,
+) {
+    errors.extend(contribution.discovery_errors.clone());
+    let observed = observe_graph_with_no_follow_cached(
+        &contribution.files,
+        &contribution.no_follow,
+        hash_cache,
+    );
+    let measurement = RequestMeasurement {
+        nodes: observed.nodes,
+        errors,
+    };
+    graph.watch_dirs.append(&mut contribution.watch_dirs);
+    graph.files.append(&mut contribution.files);
+    graph.no_follow.append(&mut contribution.no_follow);
+    graph.asset_roots.append(&mut contribution.asset_roots);
+    graph
+        .discovery_errors
+        .append(&mut contribution.discovery_errors);
+    graph.measurements.insert(key, measurement);
 }
 
 /// A changed assets authority is observed only as an opaque lexical link/root.
 /// Its referent is neither traversed nor watched; the stable real lexical
 /// parent remains watched so restoring the original binding is recoverable.
-fn add_opaque_asset_root(graph: &mut InputGraph, root: &Path, bound: &Path) {
-    let mut prefix = PathBuf::new();
-    for component in root.components() {
-        prefix.push(component.as_os_str());
-        if let Ok(metadata) = fs::symlink_metadata(&prefix)
-            && metadata.file_type().is_symlink()
-        {
-            if prefix
-                .canonicalize()
-                .is_ok_and(|canonical| bound.starts_with(canonical))
-            {
-                continue;
-            }
-            graph.files.insert(prefix.clone());
-            graph.no_follow.insert(prefix.clone());
-            add_safe_lexical_parent_watch(graph, &prefix);
-            return;
-        }
-    }
+fn add_opaque_asset_root(graph: &mut InputGraph, root: &Path) {
     graph.files.insert(root.to_path_buf());
+    graph.no_follow.insert(root.to_path_buf());
     add_safe_lexical_parent_watch(graph, root);
 }
 
@@ -1901,19 +2013,27 @@ fn observe_graph(files: &BTreeSet<PathBuf>) -> Observation {
     observe_graph_with_no_follow(files, &BTreeSet::new())
 }
 
+#[cfg(test)]
 fn observe_graph_with_no_follow(
     files: &BTreeSet<PathBuf>,
     no_follow: &BTreeSet<PathBuf>,
 ) -> Observation {
-    use std::collections::BTreeMap as Cache;
-    let mut cache: Cache<PathBuf, Result<[u8; 32], String>> = Cache::new();
+    let mut cache = BTreeMap::new();
+    observe_graph_with_no_follow_cached(files, no_follow, &mut cache)
+}
+
+fn observe_graph_with_no_follow_cached(
+    files: &BTreeSet<PathBuf>,
+    no_follow: &BTreeSet<PathBuf>,
+    cache: &mut BTreeMap<PathBuf, Result<[u8; 32], String>>,
+) -> Observation {
     let nodes = files
         .iter()
         .map(|path| {
             let state = if no_follow.contains(path) {
-                observe_node_without_following(path, &mut cache)
+                observe_node_without_following(path)
             } else {
-                observe_node(path, &mut cache)
+                observe_node(path, cache)
             };
             (path.clone(), state)
         })
@@ -1924,26 +2044,33 @@ fn observe_graph_with_no_follow(
     }
 }
 
-fn observe_node_without_following(
-    path: &Path,
-    cache: &mut BTreeMap<PathBuf, Result<[u8; 32], String>>,
-) -> NodeState {
+fn observe_node_without_following(path: &Path) -> NodeState {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return missing_node(),
         Err(error) => return unreadable_node(error.kind().to_string()),
     };
-    if !metadata.file_type().is_symlink() {
-        return observe_node(path, cache);
-    }
+    let kind = if metadata.file_type().is_symlink() {
+        NodeKind::Symlink
+    } else if metadata.is_file() {
+        NodeKind::RegularFile
+    } else if metadata.is_dir() {
+        NodeKind::Directory
+    } else {
+        NodeKind::Other
+    };
     NodeState {
-        kind: NodeKind::Symlink,
+        kind,
         canonical: None,
-        link_target: fs::read_link(path).ok(),
+        link_target: metadata
+            .file_type()
+            .is_symlink()
+            .then(|| fs::read_link(path).ok())
+            .flatten(),
         identity: Some(metadata_identity(&metadata)),
         content_sha256: None,
         readonly: Some(metadata.permissions().readonly()),
-        error_kind: Some("ForbiddenSymlink".into()),
+        error_kind: Some("OpaqueRejectedInput".into()),
     }
 }
 
@@ -2196,18 +2323,34 @@ fn absolute(path: &Path) -> Result<PathBuf, Error> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FollowUpIntent, ProtectedInputPolicy, add_confined_declared_path, copy_assets, copy_tree,
+        FollowUpIntent, ProtectedInputPolicy, RequestKey, add_confined_declared_path, copy_tree,
         discover_input_declarations, event_kind_is_relevant, materialize_input_graph,
-        observe_graph, observe_graph_with_no_follow, output, public_url, refresh_inputs_retaining,
+        observe_graph, observe_graph_with_no_follow, output, public_url, refresh_inputs,
     };
-    use crate::BuildOptions;
     use crate::input::InputDeclarations;
+    use crate::{BuildOptions, Error};
     use sha2::Digest;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::net::{IpAddr, SocketAddr};
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
+
+    fn test_policy(
+        output_root: &Path,
+        assets: Option<&Path>,
+    ) -> Result<ProtectedInputPolicy, Error> {
+        let bound_output = output::resolve_prospective(output_root)?;
+        ProtectedInputPolicy::from_output_root(bound_output, assets)
+    }
+
+    fn test_copy_assets(source: &Path, served: &Path, output_root: &Path) -> Result<(), Error> {
+        let policy = test_policy(output_root, Some(source))?;
+        let bound_source = policy
+            .assets_root()
+            .ok_or_else(|| Error::Invalid("test assets authority is unavailable".into()))?;
+        super::copy_assets(source, bound_source, served, policy.output_root(), &policy)
+    }
 
     #[test]
     fn watcher_drops_access_and_metadata_kinds_before_queueing() {
@@ -2236,8 +2379,8 @@ mod tests {
         symlink(project.join("physical/subdir"), project.join("alias"))
             .expect("alias nested directory");
         let requested = project.join("alias/../preview");
-        let policy = ProtectedInputPolicy::new(requested, None)
-            .expect("resolve with OS symlink and parent semantics");
+        let policy =
+            test_policy(&requested, None).expect("resolve with OS symlink and parent semantics");
         assert_eq!(
             policy.output_root(),
             project
@@ -2265,20 +2408,19 @@ mod tests {
         fs::write(&asset_only, b"private asset referent").expect("write target-only asset");
         let alias = project.join("alias");
         fs::create_dir_all(&project).expect("create project");
-        symlink(&temp.path().join("A"), &alias).expect("point alias at original assets");
+        symlink(temp.path().join("A"), &alias).expect("point alias at original assets");
         let lexical_assets = alias.join("subdir");
-        let policy = ProtectedInputPolicy::new(project.join("preview"), Some(&lexical_assets))
+        let policy = test_policy(&project.join("preview"), Some(&lexical_assets))
             .expect("capture original physical assets root");
         fs::remove_file(&alias).expect("remove old alias");
         symlink(temp.path().join("B"), &alias).expect("retarget alias");
 
-        let build = BuildOptions::new(project.join("config.json"), project.join("preview"));
         let declarations = InputDeclarations {
             allowed: BTreeSet::from([independent_config.clone()]),
             asset_roots: BTreeSet::from([lexical_assets.clone()]),
             ..InputDeclarations::default()
         };
-        let graph = materialize_input_graph(&build, &policy, declarations.clone(), declarations)
+        let graph = materialize_input_graph(&policy, declarations.clone(), declarations)
             .expect("materialize independently allowed config and rejected assets");
         assert!(graph.files.contains(&independent_config));
         assert!(!graph.files.contains(&asset_only));
@@ -2339,67 +2481,184 @@ mod tests {
     }
 
     #[test]
-    fn production_materializer_adoption_preserves_each_post_attempt_edit() {
-        for failed_attempt in [false, true] {
-            let temp = TempDir::new().expect("observation adoption fixture");
-            let project = temp.path().join("project");
-            fs::create_dir(&project).expect("create project root");
-            let page = project.join("page.md");
-            fs::write(&page, b"A").expect("write attempt input A");
-            let output_root = temp.path().join("preview");
-            let policy =
-                ProtectedInputPolicy::new(output_root.clone(), None).expect("bind output boundary");
-            let build = BuildOptions::new(project.join("config.json"), output_root);
-            let declarations = InputDeclarations {
-                allowed: BTreeSet::from([page.clone()]),
-                ..InputDeclarations::default()
-            };
-            let initial = materialize_input_graph(
-                &build,
-                &policy,
-                declarations.clone(),
-                declarations.clone(),
-            )
-            .expect("measure input A");
-            let mut previous = initial.clone();
-            let mut intent = FollowUpIntent::new(false);
-            intent.begin_attempt();
+    fn production_success_adoption_projects_only_retired_good_keys() {
+        let temp = TempDir::new().expect("success adoption fixture");
+        let project = temp.path().join("project");
+        fs::create_dir(&project).expect("create project root");
+        let old_good = project.join("old-good.md");
+        let page = project.join("latest.md");
+        fs::write(&old_good, b"old good").expect("write old-good input");
+        fs::write(&page, b"A").expect("write successful attempt input A");
+        let output_root = temp.path().join("preview");
+        let policy = test_policy(&output_root, None).expect("bind output boundary");
+        let old_good_scope = InputDeclarations {
+            allowed: BTreeSet::from([old_good.clone()]),
+            ..InputDeclarations::default()
+        };
+        let attempt_latest = InputDeclarations {
+            allowed: BTreeSet::from([page.clone()]),
+            ..InputDeclarations::default()
+        };
+        let attempt_scope = old_good_scope.union(&attempt_latest);
+        let mut previous =
+            materialize_input_graph(&policy, attempt_scope.clone(), attempt_latest.clone())
+                .unwrap();
+        let mut intent = FollowUpIntent::new(false);
+        intent.begin_attempt();
 
-            // The first after-attempt measurement still sees A.
-            let first_post_attempt = materialize_input_graph(
-                &build,
-                &policy,
-                declarations.clone(),
-                declarations.clone(),
-            )
-            .expect("measure unchanged A");
-            intent.adopt_measurement(&mut previous, first_post_attempt);
-            assert!(
-                !intent.required(false),
-                "unchanged initial post-attempt observation settles (failed={failed_attempt})"
-            );
+        let first_post =
+            materialize_input_graph(&policy, attempt_scope, attempt_latest.clone()).unwrap();
+        intent.adopt_measurement(&mut previous, first_post, &BTreeSet::new());
+        assert!(!intent.required(false), "unchanged A observation settles");
 
-            // A later independent measurement sees B. Adoption must retain this
-            // intent even though the newly adopted baseline now equals B.
-            fs::write(&page, b"B").expect("edit input after first post-attempt measurement");
-            let later =
-                materialize_input_graph(&build, &policy, declarations.clone(), declarations)
-                    .expect("measure later input B");
-            intent.adopt_measurement(&mut previous, later);
-            assert_eq!(
-                previous.observation.nodes[&page].content_sha256,
-                Some(sha2::Sha256::digest(b"B").into()),
-                "the baseline advances to B (failed={failed_attempt})"
-            );
-            assert!(
-                intent.required(false),
-                "A→A→B remains pending after baseline adoption (failed={failed_attempt})"
-            );
-        }
+        let retired = super::declaration_request_keys(&old_good_scope);
+        let stable =
+            materialize_input_graph(&policy, attempt_latest.clone(), attempt_latest.clone())
+                .unwrap();
+        intent.adopt_measurement(&mut previous, stable.clone(), &retired);
+        assert!(!intent.required(false), "retirement-only success settles");
+        assert!(
+            !previous
+                .measurements
+                .contains_key(&RequestKey::Allowed(old_good))
+        );
+
+        fs::write(&page, b"B").expect("edit retained input after success");
+        let later =
+            materialize_input_graph(&policy, attempt_latest.clone(), attempt_latest).unwrap();
+        intent.adopt_measurement(&mut previous, later, &BTreeSet::new());
+        assert!(
+            intent.required(false),
+            "retained A→A→B edit remains pending"
+        );
     }
 
     #[test]
-    fn failure_scope_survives_current_only_refresh_and_retires_after_success() {
+    fn production_failure_adoption_replaces_latest_without_retiring_it() {
+        let temp = TempDir::new().expect("failure adoption fixture");
+        let project = temp.path().join("project");
+        fs::create_dir(&project).expect("create project root");
+        let old_good = project.join("old-good.md");
+        let failed_b = project.join("failed-b.md");
+        let current_c = project.join("current-c.md");
+        fs::write(&old_good, b"good").expect("write old-good input");
+        fs::write(&failed_b, b"B").expect("write failed attempt input B");
+        let output_root = temp.path().join("preview");
+        let policy = test_policy(&output_root, None).expect("bind output boundary");
+        let old_good_scope = InputDeclarations {
+            allowed: BTreeSet::from([old_good.clone()]),
+            ..InputDeclarations::default()
+        };
+        let latest_b = InputDeclarations {
+            allowed: BTreeSet::from([failed_b.clone()]),
+            ..InputDeclarations::default()
+        };
+        let scope_b = old_good_scope.union(&latest_b);
+        let mut previous = materialize_input_graph(&policy, scope_b.clone(), latest_b).unwrap();
+        let mut intent = FollowUpIntent::new(false);
+        intent.begin_attempt();
+        let first_post = materialize_input_graph(
+            &policy,
+            scope_b,
+            InputDeclarations {
+                allowed: BTreeSet::from([failed_b.clone()]),
+                ..InputDeclarations::default()
+            },
+        )
+        .unwrap();
+        intent.adopt_measurement(&mut previous, first_post, &BTreeSet::new());
+        assert!(
+            !intent.required(false),
+            "unchanged failed B observation settles"
+        );
+
+        let latest_c = InputDeclarations {
+            allowed: BTreeSet::from([current_c.clone()]),
+            ..InputDeclarations::default()
+        };
+        let scope_c = old_good_scope.union(&latest_c);
+        let after_failure =
+            materialize_input_graph(&policy, scope_c.clone(), latest_c.clone()).unwrap();
+        intent.adopt_measurement(&mut previous, after_failure, &BTreeSet::new());
+        assert!(
+            intent.required(false),
+            "failure replacement preserves intent"
+        );
+        assert!(
+            !previous
+                .measurements
+                .contains_key(&RequestKey::Allowed(failed_b))
+        );
+        assert!(
+            previous
+                .measurements
+                .contains_key(&RequestKey::Allowed(current_c.clone()))
+        );
+
+        fs::write(&current_c, b"C repaired").expect("create current recovery input C");
+        let repaired = materialize_input_graph(&policy, scope_c, latest_c).unwrap();
+        intent.adopt_measurement(&mut previous, repaired, &BTreeSet::new());
+        assert!(intent.required(false), "current C repair remains pending");
+    }
+
+    #[test]
+    fn current_error_clearing_and_asset_membership_are_request_owned() {
+        let temp = TempDir::new().expect("request-owned measurement fixture");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let config = project.join("config.json");
+        fs::write(&config, b"{}").unwrap();
+        let assets = temp.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let member = assets.join("download.csv");
+        fs::write(&member, b"id,value\n1,old\n").unwrap();
+        let output_root = temp.path().join("preview");
+        let policy = test_policy(&output_root, Some(&assets)).unwrap();
+        let key = RequestKey::Allowed(config.clone());
+        let bad_current = InputDeclarations {
+            allowed: BTreeSet::from([config.clone()]),
+            asset_roots: BTreeSet::from([assets.clone()]),
+            errors: BTreeMap::from([(config.clone(), "current parse error".into())]),
+            ..InputDeclarations::default()
+        };
+        let bad =
+            materialize_input_graph(&policy, bad_current.clone(), bad_current.clone()).unwrap();
+        assert_eq!(
+            bad.measurements[&key]
+                .errors
+                .get(&config)
+                .map(String::as_str),
+            Some("current parse error")
+        );
+        assert!(
+            bad.measurements[&RequestKey::Assets(assets.clone())]
+                .nodes
+                .contains_key(&member)
+        );
+
+        let cleared = InputDeclarations {
+            allowed: BTreeSet::from([config.clone()]),
+            asset_roots: BTreeSet::from([assets.clone()]),
+            ..InputDeclarations::default()
+        };
+        let after_clear =
+            materialize_input_graph(&policy, cleared.clone(), cleared.clone()).unwrap();
+        assert!(after_clear.measurements[&key].errors.is_empty());
+        assert!(super::measurement_changed(&bad, &after_clear));
+
+        fs::remove_file(&member).unwrap();
+        let after_delete =
+            materialize_input_graph(&policy, cleared.clone(), cleared.clone()).unwrap();
+        assert!(super::measurement_changed(&after_clear, &after_delete));
+        assert!(
+            !after_delete.measurements[&RequestKey::Assets(assets)]
+                .nodes
+                .contains_key(&member)
+        );
+    }
+
+    #[test]
+    fn superseded_failed_request_scope_retires_without_a_success() {
         let temp = TempDir::new().expect("declaration retention fixture");
         let project = temp.path().join("project");
         copy_tree(
@@ -2409,77 +2668,77 @@ mod tests {
         .expect("copy real author fixture");
         let config_path = project.join("config.json");
         let build = BuildOptions::new(&config_path, temp.path().join("preview"));
-        let policy = ProtectedInputPolicy::new(build.output.clone(), None).unwrap();
+        let policy = test_policy(&build.output, None).unwrap();
         let generation = crate::GenerationOptions::default();
         let last_good = discover_input_declarations(&build, None, &generation, &policy).unwrap();
-        let retained_page = project.join("content/failed-scope.md");
-        fs::write(&retained_page, "# Failed attempt page\n").unwrap();
         let original_config = fs::read(&config_path).unwrap();
-        let mut changed: serde_json::Value = serde_json::from_slice(&original_config).unwrap();
-        changed["pages"][0]["source"] = serde_json::Value::String("content/failed-scope.md".into());
-        fs::write(&config_path, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
-        let failed_latest =
-            discover_input_declarations(&build, None, &generation, &policy).unwrap();
-        assert!(failed_latest.allowed.contains(&retained_page));
+        let select_page = |path: &str| {
+            let mut config: serde_json::Value = serde_json::from_slice(&original_config).unwrap();
+            config["pages"][0]["source"] = serde_json::Value::String(path.into());
+            fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        };
 
-        // The current config is now invalid, so discovery no longer names the
-        // failed page. Its previous attempt ownership still belongs to failure
-        // observation and must remain measured on ordinary refreshes.
-        fs::write(&config_path, b"not-json").unwrap();
-        let failed = refresh_inputs_retaining(
-            &build,
-            None,
-            &generation,
-            &last_good,
-            &failed_latest,
-            &policy,
-        )
-        .unwrap();
-        assert!(failed.files.contains(&retained_page));
-        let unchanged = refresh_inputs_retaining(
-            &build,
-            None,
-            &generation,
-            &last_good,
-            &failed_latest,
-            &policy,
-        )
-        .unwrap();
-        assert!(!super::measurement_changed(&failed, &unchanged));
+        let path_a = project.join("content/a/page.md");
+        let path_b = project.join("content/b/page.md");
+        let path_c = project.join("content/c/page.md");
+        fs::create_dir_all(path_a.parent().unwrap()).unwrap();
+        fs::create_dir_all(path_b.parent().unwrap()).unwrap();
+        fs::create_dir_all(path_c.parent().unwrap()).unwrap();
 
-        fs::write(&retained_page, "# Failed attempt page changed\n").unwrap();
-        let edited = refresh_inputs_retaining(
-            &build,
-            None,
-            &generation,
-            &last_good,
-            &failed_latest,
-            &policy,
-        )
-        .unwrap();
-        assert!(super::measurement_changed(&unchanged, &edited));
-
-        fs::write(&config_path, original_config).unwrap();
-        let recovered_latest =
-            discover_input_declarations(&build, None, &generation, &policy).unwrap();
-        let recovered =
-            materialize_input_graph(&build, &policy, recovered_latest.clone(), recovered_latest)
-                .unwrap();
-        assert!(!recovered.files.contains(&retained_page));
-        let mut follow_up = FollowUpIntent::new(true);
-        follow_up.begin_attempt();
-        let mut adopted = recovered.clone();
-        let stable = materialize_input_graph(
-            &build,
-            &policy,
-            recovered.scope.clone(),
-            recovered.latest.clone(),
-        )
-        .unwrap();
-        follow_up.adopt_measurement(&mut adopted, stable);
+        select_page("content/a/page.md");
+        let latest_a = discover_input_declarations(&build, None, &generation, &policy).unwrap();
+        let failed_a =
+            materialize_input_graph(&policy, last_good.union(&latest_a), latest_a.clone()).unwrap();
+        assert!(failed_a.files.contains(&path_a));
         assert!(
-            !follow_up.required(false),
-            "success retires the previous failed scope"
+            failed_a
+                .watch_dirs
+                .contains_key(&path_a.parent().unwrap().canonicalize().unwrap())
+        );
+
+        select_page("content/b/page.md");
+        let failed_b = refresh_inputs(&build, None, &generation, &last_good, &policy).unwrap();
+        assert!(!failed_b.files.contains(&path_a));
+        assert!(failed_b.files.contains(&path_b));
+        assert!(
+            !failed_b
+                .watch_dirs
+                .contains_key(&path_a.parent().unwrap().canonicalize().unwrap())
+        );
+        assert!(
+            failed_b
+                .watch_dirs
+                .contains_key(&path_b.parent().unwrap().canonicalize().unwrap())
+        );
+
+        select_page("content/c/page.md");
+        let failed_c = refresh_inputs(&build, None, &generation, &last_good, &policy).unwrap();
+        assert!(!failed_c.files.contains(&path_a));
+        assert!(!failed_c.files.contains(&path_b));
+        assert!(failed_c.files.contains(&path_c));
+        assert!(
+            !failed_c
+                .watch_dirs
+                .contains_key(&path_a.parent().unwrap().canonicalize().unwrap())
+        );
+        assert!(
+            !failed_c
+                .watch_dirs
+                .contains_key(&path_b.parent().unwrap().canonicalize().unwrap())
+        );
+        assert!(
+            failed_c
+                .watch_dirs
+                .contains_key(&path_c.parent().unwrap().canonicalize().unwrap())
+        );
+        assert!(super::measurement_changed(&failed_b, &failed_c));
+
+        fs::write(&path_c, "# Current recovery input\n").unwrap();
+        let recovered = refresh_inputs(&build, None, &generation, &last_good, &policy).unwrap();
+        assert!(super::measurement_changed(&failed_c, &recovered));
+        assert_eq!(
+            recovered.observation.nodes[&path_c].content_sha256,
+            Some(sha2::Sha256::digest(b"# Current recovery input\n").into())
         );
     }
 
@@ -2497,7 +2756,7 @@ mod tests {
         fs::write(source.join("shared/new.txt"), b"new file").expect("write staged child");
         fs::write(served.join("assets/shared/theme.css"), b"generated theme")
             .expect("write generated child");
-        copy_assets(&source, &served, &output).expect("merge distinct files");
+        test_copy_assets(&source, &served, &output).expect("merge distinct files");
         assert_eq!(
             fs::read(served.join("assets/attachment.csv")).expect("read staged attachment"),
             b"new attachment"
@@ -2511,7 +2770,7 @@ mod tests {
         fs::remove_file(served.join("assets/shared/new.txt")).expect("reset staged child");
         fs::write(source.join("shared/theme.css"), b"must not overwrite")
             .expect("write colliding staged file");
-        let error = copy_assets(&source, &served, &output).expect_err("file collision fails");
+        let error = test_copy_assets(&source, &served, &output).expect_err("file collision fails");
         assert!(error.to_string().contains("collides"));
         assert!(!served.join("assets/shared/new.txt").exists());
         assert_eq!(
@@ -2531,7 +2790,7 @@ mod tests {
         fs::create_dir_all(&output).expect("create output root");
         fs::write(source.join("Logo.svg"), b"staged").expect("write staged file");
         fs::write(served.join("assets/logo.svg"), b"generated").expect("write generated file");
-        let error = copy_assets(&source, &served, &output).expect_err("case collision fails");
+        let error = test_copy_assets(&source, &served, &output).expect_err("case collision fails");
         assert!(error.to_string().contains("collides"));
         assert_eq!(
             fs::read(served.join("assets/logo.svg")).expect("read generated file"),
@@ -2551,7 +2810,7 @@ mod tests {
         fs::write(source.join("new.csv"), b"staged").expect("write source file");
         fs::write(served.join("Assets/kept.css"), b"generated").expect("write sentinel");
 
-        let error = copy_assets(&source, &served, &output)
+        let error = test_copy_assets(&source, &served, &output)
             .expect_err("root spelling collision is rejected");
         assert!(error.to_string().contains("spelling collides"));
         assert!(!served.join("Assets/new.csv").exists());
@@ -2733,11 +2992,9 @@ mod tests {
             project.join("config.json"),
             temp.path().join("preview-output"),
         );
-        let policy = crate::input::ProtectedInputPolicy::new(build.output.clone(), None)
-            .expect("build protected policy");
-        let graph =
-            super::materialize_input_graph(&build, &policy, declarations.clone(), declarations)
-                .expect("materialize retained typed inputs");
+        let policy = test_policy(&build.output, None).expect("build protected policy");
+        let graph = super::materialize_input_graph(&policy, declarations.clone(), declarations)
+            .expect("materialize retained typed inputs");
         assert!(graph.files.contains(&forbidden_ancestor));
         assert!(graph.no_follow.contains(&forbidden_ancestor));
         assert!(!graph.files.contains(&outside.join("manifest.json")));
@@ -2888,8 +3145,7 @@ mod tests {
                 manifest: showcase_manifest.clone(),
                 site: "observatory".to_owned(),
             });
-        let policy = ProtectedInputPolicy::new(build.output.clone(), None)
-            .expect("create protected-input policy");
+        let policy = test_policy(&build.output, None).expect("create protected-input policy");
         let canonical_project = project.canonicalize().expect("canonical showcase root");
         let declarations = discover_input_declarations(&build, None, &generation, &policy)
             .expect("discover valid central showcase theme inputs");
@@ -2949,7 +3205,7 @@ mod tests {
         let requested = alias.join("new-parent/preview-output");
         let resolved = output::resolve_prospective(&requested).expect("resolve physical parent");
         assert!(resolved.starts_with(assets.canonicalize().unwrap()));
-        let error = output::validate_asset_output_boundary(&requested, &assets)
+        let error = output::validate_asset_output_boundary(&resolved, &assets)
             .expect_err("overlapping output is refused");
         assert!(error.to_string().contains("overlap"));
         assert!(!assets.join("new-parent").exists());

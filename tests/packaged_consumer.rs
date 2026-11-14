@@ -757,6 +757,10 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         }
         command
             .env("PATH", &cli_path)
+            .env_remove("AKIBIYORI_COBALT")
+            .env_remove("AKIBIYORI_PAGEFIND")
+            .env_remove("COBALT")
+            .env_remove("PAGEFIND")
             .env_remove("PAGEFIND_UNSTABLE_INDEX_CHUNK_SIZE")
             .current_dir(&external);
         let preview = InstalledPreview::start(command);
@@ -766,8 +770,9 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
         assert!(String::from_utf8_lossy(&body).contains("Weather"));
         let mut path_discriminators = Vec::new();
-        for path in ["//reference", "/%2freference"] {
-            let (bad_headers, bad_body) = installed_http_get(&url, path);
+        for suffix in ["//reference", "/%2freference"] {
+            let path = format!("{}{suffix}", prefix.unwrap_or(""));
+            let (bad_headers, bad_body) = installed_http_get(&url, &path);
             assert!(
                 bad_headers.starts_with("HTTP/1.1 400"),
                 "raw/encoded slash discriminator {path}: {bad_headers}"
@@ -775,6 +780,13 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             assert!(!bad_headers.to_ascii_lowercase().contains("location:"));
             assert_eq!(bad_body, b"bad request");
             path_discriminators.push(json!({"path": path, "status": 400}));
+        }
+        if prefix.is_some() {
+            let (outside_headers, _) = installed_http_get(&url, "/%2freference");
+            assert!(
+                outside_headers.starts_with("HTTP/1.1 404"),
+                "encoded request outside mounted prefix remains 404: {outside_headers}"
+            );
         }
         let asset_path = match prefix {
             Some(prefix) => format!("{prefix}/assets/download.csv"),
@@ -1254,6 +1266,10 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
     fs::rename(&package_source, &moved_source)
         .expect("move only test-owned extracted package tree");
     let mut library_previews = Vec::new();
+    let empty_tool_path = external.join("empty-native-tool-path");
+    fs::create_dir_all(&empty_tool_path).expect("create owned empty native-tool PATH");
+    assert!(!empty_tool_path.join("cobalt").exists());
+    assert!(!empty_tool_path.join("pagefind").exists());
     for (name, base_path, route) in [
         ("root", "", "/"),
         ("prefix", "/package-prefix", "/package-prefix/"),
@@ -1266,7 +1282,9 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             .arg(site_source.join("config.json"))
             .arg(&preview_output)
             .arg(base_path)
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", &empty_tool_path)
+            .env_remove("AKIBIYORI_COBALT")
+            .env_remove("AKIBIYORI_PAGEFIND")
             .env_remove("COBALT")
             .env_remove("PAGEFIND")
             .env_remove("PAGEFIND_UNSTABLE_INDEX_CHUNK_SIZE")
@@ -1277,6 +1295,25 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         let (headers, body) = installed_http_get(&url, route);
         assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
         assert!(String::from_utf8_lossy(&body).contains("Weather"));
+        let mut slash_discriminators = Vec::new();
+        for suffix in ["//reference", "/%2freference"] {
+            let path = format!("{base_path}{suffix}");
+            let (bad_headers, bad_body) = installed_http_get(&url, &path);
+            assert!(
+                bad_headers.starts_with("HTTP/1.1 400"),
+                "{path}: {bad_headers}"
+            );
+            assert!(!bad_headers.to_ascii_lowercase().contains("location:"));
+            assert_eq!(bad_body, b"bad request");
+            slash_discriminators.push(json!({"path": path, "status": 400}));
+        }
+        if !base_path.is_empty() {
+            let (outside_headers, _) = installed_http_get(&url, "/%2freference");
+            assert!(
+                outside_headers.starts_with("HTTP/1.1 404"),
+                "{outside_headers}"
+            );
+        }
         let page = site_source.join("content/index.md");
         let original = fs::read(&page).expect("read public starter page");
         let marker = format!("\n\n## External library preview edit {name}\n");
@@ -1306,6 +1343,8 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             "outside_checkout": true,
             "outside_extracted_package_at_execution": true,
             "native_tools_on_path": false,
+            "native_tool_path": empty_tool_path,
+            "slash_discriminators": slash_discriminators,
             "watched_edit_rebuilt": true,
             "public_control_cancel_joined": true,
         }));
@@ -1323,9 +1362,12 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             .arg(site_source.join("config.json"))
             .arg(&preview_output)
             .arg(base_path)
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", &empty_tool_path)
             .env("AKIBIYORI_COBALT", &cobalt_resolved)
             .env("AKIBIYORI_PAGEFIND", &pagefind_resolved)
+            .env_remove("COBALT")
+            .env_remove("PAGEFIND")
+            .env_remove("PAGEFIND_UNSTABLE_INDEX_CHUNK_SIZE")
             .current_dir(&external);
         let preview = LibraryPreview::start(command);
         let url = preview.ready_url();
@@ -1334,12 +1376,23 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
         assert!(String::from_utf8_lossy(&body).contains("Weather"));
         let mut slash_discriminators = Vec::new();
-        for path in ["//reference", "/%2freference"] {
-            let (bad_headers, bad_body) = installed_http_get(&url, path);
-            assert!(bad_headers.starts_with("HTTP/1.1 400"), "{bad_headers}");
+        for suffix in ["//reference", "/%2freference"] {
+            let path = format!("{base_path}{suffix}");
+            let (bad_headers, bad_body) = installed_http_get(&url, &path);
+            assert!(
+                bad_headers.starts_with("HTTP/1.1 400"),
+                "{path}: {bad_headers}"
+            );
             assert!(!bad_headers.to_ascii_lowercase().contains("location:"));
             assert_eq!(bad_body, b"bad request");
             slash_discriminators.push(json!({"path": path, "status": 400}));
+        }
+        if !base_path.is_empty() {
+            let (outside_headers, _) = installed_http_get(&url, "/%2freference");
+            assert!(
+                outside_headers.starts_with("HTTP/1.1 404"),
+                "{outside_headers}"
+            );
         }
         preview.stop();
         external_previews.push(json!({
@@ -1355,6 +1408,7 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             "pagefind": pagefind_resolved,
             "pagefind_version": pagefind_version,
             "pagefind_sha256": sha256(&pagefind_resolved),
+            "native_tool_path": empty_tool_path,
             "slash_discriminators": slash_discriminators,
             "public_control_cancel_joined": true,
         }));

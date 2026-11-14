@@ -65,20 +65,13 @@ pub(crate) struct GenerationDirectory {
 
 impl OutputSession {
     pub(crate) fn open(
-        requested_root: &Path,
         build: &BuildOptions,
         assets: Option<&Path>,
         generation: &GenerationOptions,
         protected_inputs: &ProtectedInputPolicy,
     ) -> Result<Self, Error> {
         validate_base_path(&build.base_path)?;
-        let requested_physical = resolve_prospective(requested_root)?;
         let root = protected_inputs.output_root().to_path_buf();
-        if requested_physical != root {
-            return Err(Error::Invalid(
-                "preview output path changed physical location before ownership was opened".into(),
-            ));
-        }
         validate_boundaries(build, &root, assets, generation, protected_inputs)?;
 
         let root_existed = preflight_root(&root)?;
@@ -617,7 +610,7 @@ fn validate_boundaries(
             ));
         }
         let assets_physical = assets.canonicalize().map_err(|e| Error::read(&assets, e))?;
-        validate_asset_output_boundary(output, &assets)?;
+        validate_asset_output_boundary(protected_inputs.output_root(), &assets)?;
         if config.starts_with(&assets_physical) {
             return Err(Error::Invalid(
                 "preview assets cannot contain the config tree".into(),
@@ -645,7 +638,6 @@ fn reject_allowed_input(output: &Path, input: &Path, label: &str) -> Result<(), 
 }
 
 pub(super) fn validate_asset_output_boundary(output: &Path, assets: &Path) -> Result<(), Error> {
-    let output = resolve_prospective(output)?;
     let assets = absolute(assets)?;
     let metadata = fs::symlink_metadata(&assets).map_err(|e| Error::read(&assets, e))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -654,7 +646,7 @@ pub(super) fn validate_asset_output_boundary(output: &Path, assets: &Path) -> Re
         ));
     }
     let assets_physical = assets.canonicalize().map_err(|e| Error::read(&assets, e))?;
-    if output.starts_with(&assets_physical) || assets_physical.starts_with(&output) {
+    if output.starts_with(&assets_physical) || assets_physical.starts_with(output) {
         return Err(Error::Invalid(
             "preview assets and output trees must not overlap".into(),
         ));

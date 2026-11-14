@@ -26,6 +26,8 @@ const MAX_SCALAR_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) struct ProtectedInputPolicy {
     output_root: PathBuf,
     assets_root: Option<PathBuf>,
+    #[cfg(feature = "live-preview")]
+    asset_symlink_targets: BTreeMap<PathBuf, PathBuf>,
 }
 
 /// Original logical requests retained for recovery. Filesystem identities and
@@ -55,55 +57,114 @@ impl InputDeclarations {
         combined
             .asset_roots
             .extend(other.asset_roots.iter().cloned());
-        combined.errors.extend(other.errors.clone());
+        // Discovery errors describe the current authored observation, not a
+        // durable declaration that should survive a later valid refresh.
+        combined.errors = other.errors.clone();
         combined
     }
 }
 
 impl ProtectedInputPolicy {
     #[cfg(feature = "live-preview")]
-    pub(crate) fn new(output_root: PathBuf, assets: Option<&Path>) -> Result<Self, Error> {
-        let output_root = resolve_prospective(&output_root)?;
+    pub(crate) fn from_output_root(
+        output_root: PathBuf,
+        assets: Option<&Path>,
+    ) -> Result<Self, Error> {
+        if !output_root.is_absolute() {
+            return Err(Error::Invalid(
+                "bound preview output root must be absolute".into(),
+            ));
+        }
         let assets_root = if let Some(assets_root) = assets {
-            let physical = resolve_prospective(assets_root)?;
+            let logical = absolute_normalized(assets_root)?;
+            let metadata =
+                fs::symlink_metadata(&logical).map_err(|error| Error::read(&logical, error))?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(Error::Invalid(
+                    "preview assets must be a real directory".into(),
+                ));
+            }
+            let physical = logical
+                .canonicalize()
+                .map_err(|error| Error::read(&logical, error))?;
             if physical.starts_with(&output_root) || output_root.starts_with(&physical) {
                 return Err(Error::Invalid(
                     "preview assets and output trees must not overlap".into(),
                 ));
             }
-            Some(physical)
+            Some((physical, asset_symlink_targets(&logical)?))
         } else {
             None
+        };
+        let (assets_root, asset_symlink_targets) = match assets_root {
+            Some((root, links)) => (Some(root), links),
+            None => (None, BTreeMap::new()),
         };
         Ok(Self {
             output_root,
             assets_root,
+            asset_symlink_targets,
         })
     }
 
+    #[cfg(feature = "live-preview")]
     pub(crate) fn output_root(&self) -> &Path {
         &self.output_root
     }
 
+    #[cfg(feature = "live-preview")]
     pub(crate) fn assets_root(&self) -> Option<&Path> {
         self.assets_root.as_deref()
     }
 
+    #[cfg(feature = "live-preview")]
     pub(crate) fn check_asset_root(&self, path: &Path) -> Result<(), Error> {
         let Some(bound) = &self.assets_root else {
             return Err(Error::Invalid(
                 "preview has no bound assets directory".into(),
             ));
         };
-        let current = resolve_prospective(path)?;
+        let logical = absolute_normalized(path)?;
+        let metadata =
+            fs::symlink_metadata(&logical).map_err(|error| Error::read(&logical, error))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(Error::Invalid(format!(
+                "preview assets must remain a real directory: {}",
+                logical.display()
+            )));
+        }
+        let current = logical
+            .canonicalize()
+            .map_err(|error| Error::read(&logical, error))?;
         if &current == bound {
             Ok(())
         } else {
             Err(Error::Invalid(format!(
                 "preview assets path changed physical location: {}",
-                path.display()
+                logical.display()
             )))
         }
+    }
+
+    #[cfg(feature = "live-preview")]
+    pub(crate) fn rejected_asset_anchor(&self, path: &Path) -> Result<PathBuf, Error> {
+        let logical = absolute_normalized(path)?;
+        let mut prefix = PathBuf::new();
+        for component in logical.components() {
+            prefix.push(component.as_os_str());
+            let metadata = match fs::symlink_metadata(&prefix) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(Error::read(&prefix, error)),
+            };
+            if metadata.file_type().is_symlink() {
+                let target = fs::read_link(&prefix).map_err(|error| Error::read(&prefix, error))?;
+                if self.asset_symlink_targets.get(&prefix) != Some(&target) {
+                    return Ok(prefix);
+                }
+            }
+        }
+        Ok(logical)
     }
 
     pub(crate) fn check_allowed(&self, path: &Path, label: &str) -> Result<(), Error> {
@@ -176,6 +237,22 @@ impl ProtectedInputPolicy {
     }
 }
 
+#[cfg(feature = "live-preview")]
+fn asset_symlink_targets(path: &Path) -> Result<BTreeMap<PathBuf, PathBuf>, Error> {
+    let mut links = BTreeMap::new();
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        let metadata =
+            fs::symlink_metadata(&prefix).map_err(|error| Error::read(&prefix, error))?;
+        if metadata.file_type().is_symlink() {
+            let target = fs::read_link(&prefix).map_err(|error| Error::read(&prefix, error))?;
+            links.insert(prefix.clone(), target);
+        }
+    }
+    Ok(links)
+}
+
 pub(crate) fn ensure_regular_file(path: &Path, label: &str) -> Result<(), Error> {
     let metadata = fs::metadata(path).map_err(|error| Error::read(path, error))?;
     if metadata.is_file() {
@@ -204,6 +281,11 @@ fn absolute_normalized(path: &Path) -> Result<PathBuf, Error> {
 /// This is used only to compare a candidate with the managed preview root.
 pub(crate) fn resolve_prospective(path: &Path) -> Result<PathBuf, Error> {
     let absolute = absolute_normalized(path)?;
+    match absolute.canonicalize() {
+        Ok(canonical) => return Ok(canonical),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::read(&absolute, error)),
+    }
     let mut resolved = PathBuf::new();
     let mut missing = VecDeque::<std::ffi::OsString>::new();
     for component in absolute.components() {

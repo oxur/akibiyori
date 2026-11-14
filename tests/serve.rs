@@ -220,6 +220,13 @@ impl PreviewEvents {
     fn recv_timeout(&self, timeout: Duration) -> Result<PreviewEvent, mpsc::RecvTimeoutError> {
         let deadline = Instant::now() + timeout;
         loop {
+            match self.receiver.try_recv() {
+                Ok(event) => return Ok(event),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(mpsc::RecvTimeoutError::Disconnected);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
             if self.completion.lock().is_ok_and(|status| status.is_some()) {
                 return Err(mpsc::RecvTimeoutError::Disconnected);
             }
@@ -251,6 +258,10 @@ impl PreviewEvents {
 
     fn try_recv(&self) -> Result<PreviewEvent, mpsc::TryRecvError> {
         self.receiver.try_recv()
+    }
+
+    fn drain_queued(&self) -> Vec<PreviewEvent> {
+        self.receiver.try_iter().collect()
     }
 }
 
@@ -1119,6 +1130,191 @@ fn post_ready_fifo_authored_input_fails_and_recovers_as_regular_file() {
 
 #[cfg(unix)]
 #[test]
+fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
+    use std::os::unix::fs::FileTypeExt;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+
+    struct OwnedCli {
+        child: Option<Child>,
+        config: std::path::PathBuf,
+        backup: std::path::PathBuf,
+    }
+
+    impl OwnedCli {
+        fn child_mut(&mut self) -> &mut Child {
+            self.child.as_mut().expect("owned CLI child is present")
+        }
+
+        fn interrupt_and_wait(&mut self) -> ExitStatus {
+            let child = self.child_mut();
+            let signal = Command::new("/bin/kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()
+                .expect("send SIGINT only to this owned CLI child");
+            assert!(signal.success(), "targeted SIGINT was delivered");
+            wait_child(self.child_mut(), Duration::from_secs(10))
+                .expect("owned CLI exits after SIGINT within the bound")
+        }
+    }
+
+    impl Drop for OwnedCli {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = Command::new("/bin/kill")
+                    .args(["-INT", &child.id().to_string()])
+                    .status();
+                if wait_child(&mut child, Duration::from_secs(2)).is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            if fs::symlink_metadata(&self.config)
+                .is_ok_and(|metadata| metadata.file_type().is_fifo())
+                && self.backup.is_file()
+            {
+                let _ = fs::remove_file(&self.config);
+                let _ = fs::rename(&self.backup, &self.config);
+            }
+        }
+    }
+
+    fn wait_child(child: &mut Child, timeout: Duration) -> Result<ExitStatus, ()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn wait_log_contains(
+        child: &mut Child,
+        stdout: &Path,
+        stderr: &Path,
+        needle: &str,
+        timeout: Duration,
+    ) -> (String, String) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let out = fs::read_to_string(stdout).unwrap_or_default();
+            let err = fs::read_to_string(stderr).unwrap_or_default();
+            if out.contains(needle) || err.contains(needle) {
+                return (out, err);
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("owned CLI exited {status} before `{needle}`; stdout={out}; stderr={err}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for `{needle}`; stdout={out}; stderr={err}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn make_fifo(path: &Path) {
+        let status = Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("create actual host FIFO");
+        assert!(status.success(), "host mkfifo succeeds");
+    }
+
+    let temp = TempDir::new().expect("owned CLI FIFO fixture");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let config = project.join("config.json");
+    let backup = project.join("config.saved.json");
+    let fifo_staging = project.join("config.fifo");
+    let repair_staging = project.join("config.repair.json");
+    let output = temp.path().join("preview");
+    let stdout_path = temp.path().join("cli.stdout.log");
+    let stderr_path = temp.path().join("cli.stderr.log");
+    let probe = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .expect("reserve a known loopback port");
+    let address = probe.local_addr().unwrap();
+    drop(probe);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_akibiyori"))
+        .args(["serve", "--config"])
+        .arg(&config)
+        .args(["--output"])
+        .arg(&output)
+        .args(["--host", "127.0.0.1", "--port"])
+        .arg(address.port().to_string())
+        .stdout(Stdio::from(fs::File::create(&stdout_path).unwrap()))
+        .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()))
+        .spawn()
+        .expect("start actual compiled Akibiyori CLI");
+    let mut cli = OwnedCli {
+        child: Some(child),
+        config: config.clone(),
+        backup: backup.clone(),
+    };
+    let (ready_stdout, ready_stderr) = wait_log_contains(
+        cli.child_mut(),
+        &stdout_path,
+        &stderr_path,
+        "preview ready:",
+        Duration::from_secs(60),
+    );
+    assert!(ready_stdout.contains(&format!("127.0.0.1:{}", address.port())));
+    assert!(!ready_stderr.contains("error:"), "{ready_stderr}");
+    let (last_good_headers, last_good_body) = request(address, "/", "GET");
+    assert!(
+        last_good_headers.starts_with("HTTP/1.1 200"),
+        "{last_good_headers}"
+    );
+    assert!(String::from_utf8_lossy(&last_good_body).contains("Observatory Catalog"));
+
+    fs::copy(&config, &backup).expect("retain a regular repair copy");
+    make_fifo(&fifo_staging);
+    fs::rename(&fifo_staging, &config).expect("atomically replace primary config with FIFO");
+    let (_, failure_stderr) = wait_log_contains(
+        cli.child_mut(),
+        &stdout_path,
+        &stderr_path,
+        "regular file",
+        Duration::from_secs(30),
+    );
+    assert!(failure_stderr.contains("regular file"), "{failure_stderr}");
+    let fifo_metadata = fs::symlink_metadata(&config).expect("inspect installed config FIFO");
+    assert!(fifo_metadata.file_type().is_fifo());
+    let (still_served_headers, still_served_body) = request(address, "/", "GET");
+    assert!(
+        still_served_headers.starts_with("HTTP/1.1 200"),
+        "{still_served_headers}"
+    );
+    assert!(String::from_utf8_lossy(&still_served_body).contains("Observatory Catalog"));
+
+    fs::copy(&backup, &repair_staging).expect("prepare regular config repair");
+    fs::rename(&repair_staging, &config).expect("atomically restore regular primary config");
+    let (repaired_stdout, _) = wait_log_contains(
+        cli.child_mut(),
+        &stdout_path,
+        &stderr_path,
+        "preview rebuilt:",
+        Duration::from_secs(60),
+    );
+    assert!(repaired_stdout.contains("preview rebuilt:"));
+
+    let status = cli.interrupt_and_wait();
+    assert!(
+        status.success(),
+        "owned CLI exits 0 after targeted Ctrl-C: {status}"
+    );
+    cli.child.take();
+}
+
+#[cfg(unix)]
+#[test]
 fn changed_config_cannot_select_a_generated_preview_markdown_source() {
     use std::os::unix::fs::symlink;
 
@@ -1227,9 +1423,15 @@ fn output_alias_parent_segments_bind_generated_input_rejection_to_physical_root(
     symlink(physical.join("subdir"), project.join("alias"))
         .expect("create directory alias used by output spelling");
     let config_path = project.join("config.json");
+    let assets_root = project.join("author-assets");
+    fs::create_dir_all(assets_root.join("output-parent"))
+        .expect("create selected asset root and alias target");
+    fs::write(assets_root.join("attachment.csv"), b"id,value\n1,asset\n")
+        .expect("write authored attachment");
     let requested = project.join("alias/../preview");
     let physical_output = physical.join("preview");
     let options = ServeOptions::new(BuildOptions::new(&config_path, &requested))
+        .with_assets(assets_root.clone())
         .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
     let (service, events) = RunningPreview::start(options);
     let ready = wait_event(&events, |event| matches!(event, PreviewEvent::Ready { .. }));
@@ -1278,6 +1480,36 @@ fn output_alias_parent_segments_bind_generated_input_rejection_to_physical_root(
     wait_event(&events, |event| {
         matches!(event, PreviewEvent::Rebuilt { .. })
     });
+
+    // Retarget the caller's output spelling into the selected assets tree.
+    // The session remains bound to physical_output, so this valid page edit
+    // must publish without treating the still-separate assets as overlapping.
+    fs::remove_file(project.join("alias")).expect("remove original output alias");
+    symlink(assets_root.join("output-parent"), project.join("alias"))
+        .expect("retarget output alias into assets tree");
+    let page = project.join("content/index.md");
+    fs::write(
+        &page,
+        "# Bound output remains fixed\n\nAttachment stays valid.\n",
+    )
+    .expect("edit Markdown after output alias retarget");
+    wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (attachment_headers, attachment_body) = request(address, "/assets/attachment.csv", "GET");
+    assert!(
+        attachment_headers.starts_with("HTTP/1.1 200"),
+        "{attachment_headers}"
+    );
+    assert_eq!(attachment_body, b"id,value\n1,asset\n");
+    assert_eq!(
+        site_root
+            .ancestors()
+            .find(|path| path.join(".akibiyori-preview-state").is_dir())
+            .unwrap(),
+        physical_output.canonicalize().unwrap(),
+        "output alias retarget cannot change the original publication authority"
+    );
     service.stop().expect("release output owner after recovery");
 }
 
@@ -1354,6 +1586,39 @@ fn retargeted_asset_parent_fails_closed_and_restoring_bound_path_recovers() {
     wait_event(&events, |event| {
         matches!(event, PreviewEvent::Rebuilt { .. })
     });
+
+    // A retargeted parent plus a selected-root leaf symlink back to the
+    // originally bound directory is still invalid for the logical asset role.
+    fs::remove_dir_all(&second_root).expect("remove replacement asset directory");
+    symlink(&first_root, &second_root).expect("make replacement leaf link to bound directory");
+    fs::remove_file(&alias).expect("remove restored original asset alias");
+    symlink(temp.path().join("B"), &alias).expect("retarget parent to same-bound leaf link");
+    let leaf_link_failure = wait_event(&events, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    assert!(matches!(
+        leaf_link_failure,
+        PreviewEvent::BuildFailed { .. }
+    ));
+    let (leaf_link_headers, leaf_link_body) = request(address, "/assets/first.csv", "GET");
+    assert!(
+        leaf_link_headers.starts_with("HTTP/1.1 200"),
+        "{leaf_link_headers}"
+    );
+    assert_eq!(leaf_link_body, b"bound,asset\n");
+    fs::remove_file(&alias).expect("remove same-bound leaf alias");
+    symlink(temp.path().join("A"), &alias).expect("restore original parent after leaf-link case");
+    fs::remove_file(&second_root).expect("remove rejected leaf link");
+    fs::create_dir(&second_root).expect("restore replacement directory for later phases");
+    fs::write(
+        second_root.join("replacement-only.csv"),
+        b"other,referent\n",
+    )
+    .expect("restore replacement asset fixture");
+    wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+
     fs::remove_dir_all(&first_root).expect("remove same-path assets directory");
     let missing = wait_event(&events, |event| {
         matches!(event, PreviewEvent::BuildFailed { .. })
@@ -1593,17 +1858,42 @@ fn initial_pipeline_failure_after_listener_and_watcher_setup_releases_resources(
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         let contract = project.join(value["contracts"][0]["path"].as_str().unwrap());
         let original_contract = fs::read(&contract).expect("read valid contract");
-        fs::write(&contract, b"not a valid OpenAPI document").expect("corrupt contract body");
+        let page = project.join("content/index.md");
         let output = temp.path().join(if watch {
             "watched-output"
         } else {
             "no-watch-output"
         });
-        let mut options = ServeOptions::new(BuildOptions::new(&config, &output))
-            .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        let port_probe = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .expect("reserve an actual loopback port for restart identity");
+        let address = port_probe.local_addr().unwrap();
+        drop(port_probe);
+        let seed_options =
+            ServeOptions::new(BuildOptions::new(&config, &output)).with_address(address);
+        let mut options = seed_options.clone();
         if !watch {
             options = options.without_watch();
         }
+
+        // Seed the same owned output with real successful G1 and G2 heads.
+        let (first_service, first_events) = RunningPreview::start(seed_options);
+        let ready = wait_event(&first_events, |event| {
+            matches!(event, PreviewEvent::Ready { .. })
+        });
+        assert!(matches!(ready, PreviewEvent::Ready { address: bound, .. } if bound == address));
+        fs::write(&page, "# Prior successful head G2\n\nSecond generation.\n")
+            .expect("edit real Markdown to build G2");
+        wait_event(&first_events, |event| {
+            matches!(event, PreviewEvent::Rebuilt { .. })
+        });
+        first_service.stop().expect("stop after committing G2");
+        let heads_path = output.join(".akibiyori-preview-state/heads.json");
+        let prior_heads: serde_json::Value =
+            serde_json::from_slice(&fs::read(&heads_path).unwrap()).unwrap();
+        assert!(prior_heads["current"].as_str().is_some());
+        assert!(prior_heads["previous"].as_str().is_some());
+
+        fs::write(&contract, b"not a valid OpenAPI document").expect("corrupt contract body");
         let event_count = std::cell::Cell::new(0);
         let error = serve(&options, &PreviewControl::default(), |_| {
             event_count.set(event_count.get() + 1)
@@ -1614,21 +1904,19 @@ fn initial_pipeline_failure_after_listener_and_watcher_setup_releases_resources(
             "pipeline error should identify the invalid real contract: {error}"
         );
         assert_eq!(event_count.get(), 0, "initial failures emit no events");
-        let heads: serde_json::Value = serde_json::from_slice(
-            &fs::read(output.join(".akibiyori-preview-state/heads.json"))
-                .expect("initial failure commits heads after acquiring output lease"),
-        )
-        .expect("parse failed generation heads");
-        assert!(heads["current"].is_null());
+        let heads: serde_json::Value =
+            serde_json::from_slice(&fs::read(&heads_path).unwrap()).unwrap();
+        assert_eq!(heads["current"], prior_heads["current"]);
+        assert_eq!(heads["previous"], prior_heads["previous"]);
         assert!(heads["latest_failed"].as_str().is_some());
 
         fs::write(&contract, original_contract).expect("repair contract at same path");
         let (service, events) = RunningPreview::start(options);
         let ready = wait_event(&events, |event| matches!(event, PreviewEvent::Ready { .. }));
-        assert!(matches!(ready, PreviewEvent::Ready { .. }));
+        assert!(matches!(ready, PreviewEvent::Ready { address: bound, .. } if bound == address));
         service
             .stop()
-            .expect("repaired retry proves listener, watcher, and output lease were released");
+            .expect("same-port repaired restart proves listener and lease were released");
     }
 }
 
@@ -2336,12 +2624,10 @@ fn cancellation_during_initial_success_prune_commits_heads_without_ready() {
     restart
         .stop()
         .expect("initial prune cancellation joins service");
+    let queued_after_join = restart_events.drain_queued();
     assert!(
-        matches!(
-            restart_events.recv_timeout(Duration::from_millis(10)),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        ),
-        "the cancelled initial attempt emitted no Ready/Rebuilt event"
+        queued_after_join.is_empty(),
+        "the cancelled initial attempt emitted no Ready/Rebuilt event: {queued_after_join:?}"
     );
     let heads: serde_json::Value =
         serde_json::from_slice(&fs::read(state.join("heads.json")).unwrap()).unwrap();
