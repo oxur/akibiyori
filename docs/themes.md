@@ -253,19 +253,16 @@ cat > "$AUTHOR_DIR/site.json" <<'JSON'
 JSON
 ```
 
-The actual CLI build command is:
+The actual CLI build command uses Akibiyori's default build engines:
 
 ```sh
-COBALT=/path/to/cobalt
-PAGEFIND=/path/to/pagefind
 CLI="$PWD/target/observatory-public/debug/akibiyori"
-"$CLI" build --config "$AUTHOR_DIR/site.json" --output "$AUTHOR_DIR/root" \
-  --cobalt "$COBALT" --pagefind "$PAGEFIND"
+"$CLI" build --config "$AUTHOR_DIR/site.json" --output "$AUTHOR_DIR/root"
 "$CLI" build --config "$AUTHOR_DIR/site.json" --output "$AUTHOR_DIR/prefix" \
-  --base-path /author-example --cobalt "$COBALT" --pagefind "$PAGEFIND"
+  --base-path /author-example
 ```
 
-Use Cobalt 0.20.4 and Pagefind 1.5.2, the versions exercised by the project. Akibiyori does not download them. See the installation guide for the [Cobalt install instructions](../install/) and the native tools' official release information. To enable the API columns layout and sanitized Markdown descriptions for a modern OpenAPI input, add the existing site-level `reference` settings to the copied config; `layout: "columns"` and `descriptions: "markdown"` are separate opt-ins. The public [configuration guide](../configuration/) describes those settings.
+Explicit Cobalt and Pagefind executable overrides are optional; when used, install Cobalt 0.20.4 and Pagefind 1.5.2, the versions exercised by the project. See the installation guide for the [Cobalt install instructions](../install/) and the native tools' official release information. To enable the API columns layout and sanitized Markdown descriptions for a modern OpenAPI input, add the existing site-level `reference` settings to the copied config; `layout: "columns"` and `descriptions: "markdown"` are separate opt-ins. The public [configuration guide](../configuration/) describes those settings.
 
 The generated `/search/` is local to each output. A deployment mounted below a URL prefix must serve the prefixed tree at that same prefix. The project verifies actual root and `/author-example` outputs and bytes; it does not make a live API call or install a Rust fork, npm package or second renderer.
 

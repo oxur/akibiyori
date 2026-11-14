@@ -47,7 +47,7 @@ The standalone example uses the Botanist family for both sides of the Deploy pai
 }
 ```
 
-Run the root and `/botanist-theme` builds with real Cobalt and Pagefind installed:
+Run the root and `/botanist-theme` builds with Akibiyori's default build engines:
 
 ```sh
 make botanist-example botanist-example-prefix

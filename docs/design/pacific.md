@@ -67,7 +67,7 @@ fn selected_pair() -> (&'static str, &'static str) {
 
 ## Build the standalone pair
 
-The Observatory config is `examples/observatory/config-theme-pacific.json`. It selects Pacific Espresso and Pacific Creme in Deploy with System as the initial visitor preference. The public labels map to stable IDs `pacific-night` and `pacific-day`. Build both the root and `/pacific-theme` versions with the real Cobalt and Pagefind tools:
+The Observatory config is `examples/observatory/config-theme-pacific.json`. It selects Pacific Espresso and Pacific Creme in Deploy with System as the initial visitor preference. The public labels map to stable IDs `pacific-night` and `pacific-day`. Build both the root and `/pacific-theme` versions with Akibiyori's default build engines:
 
 ```sh
 make pacific-example pacific-example-prefix

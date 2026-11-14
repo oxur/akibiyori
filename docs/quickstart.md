@@ -126,7 +126,7 @@ To assemble another valid manifest, set `SHOWCASE_MANIFEST=/path/to/manifest.jso
 
 <h2 id="build-a-botanist-demo-from-an-external-copy">Build a Botanist Demo from an external copy</h2>
 
-This walkthrough copies only the Observatory's authored content, contract directory and Botanist config to a fresh directory outside the checkout. From the repository root, run the real CLI with real Cobalt and Pagefind executables:
+This walkthrough copies only the Observatory's authored content, contract directory and Botanist config to a fresh directory outside the checkout. From the repository root, run the real CLI with its default build engines:
 
 ```sh
 botanist_site=$(mktemp -d)
@@ -142,8 +142,7 @@ cargo run --locked -- build \
   --config "$botanist_site/config.json" \
   --output "$botanist_site/prefix-build" \
   --base-path /botanist-preview \
-  --theme-mode demo \
-  --cobalt cobalt --pagefind pagefind
+  --theme-mode demo
 ```
 
 The first output serves from `$botanist_site/root-build/site` at `/`; the second serves from `$botanist_site/prefix-build/site` at `/botanist-preview/`. Serve each containing `site` directory as the web root. The root build includes `/docs/reading-an-observation/`, `/reference/` and `/search/`; the prefix build includes `/botanist-preview/docs/reading-an-observation/`, `/botanist-preview/reference/` and `/botanist-preview/search/`. Both output directories are distinct and new for this example. The built-in Botanist family supplies its profile values, stylesheet and existing font dependencies, so the copied directory needs no theme, CSS or font files.
