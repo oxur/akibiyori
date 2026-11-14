@@ -6,7 +6,9 @@ use clap::ValueEnum;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::input::{ConfinedInput, ProtectedInputPolicy};
+#[cfg(feature = "live-preview")]
+use crate::input::ConfinedInput;
+use crate::input::ProtectedInputPolicy;
 use crate::{Error, read_icon_input_with_policy};
 
 #[derive(Debug, Deserialize)]
@@ -126,6 +128,7 @@ impl ThemePresentation {
 impl ThemeSelection {
     /// Return the files that participate in resolving this selection. This uses
     /// the same typed manifests and relative-path rules as the build pipeline.
+    #[cfg(feature = "live-preview")]
     pub(crate) fn preview_inputs_with_policy(
         &self,
         config_root: &Path,

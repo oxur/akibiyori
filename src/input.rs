@@ -1,6 +1,8 @@
 //! Bounded, source-order-preserving contract input readers.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+#[cfg(feature = "live-preview")]
+use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -28,6 +30,7 @@ pub(crate) struct ProtectedInputPolicy {
 
 /// Original logical requests retained for recovery. Filesystem identities and
 /// observations are intentionally absent; those are rebuilt on every refresh.
+#[cfg(feature = "live-preview")]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct InputDeclarations {
     pub(crate) allowed: BTreeSet<PathBuf>,
@@ -36,12 +39,14 @@ pub(crate) struct InputDeclarations {
     pub(crate) errors: BTreeMap<PathBuf, String>,
 }
 
+#[cfg(feature = "live-preview")]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ConfinedInput {
     pub(crate) root: PathBuf,
     pub(crate) relative: PathBuf,
 }
 
+#[cfg(feature = "live-preview")]
 impl InputDeclarations {
     pub(crate) fn union(&self, other: &Self) -> Self {
         let mut combined = self.clone();
@@ -56,6 +61,7 @@ impl InputDeclarations {
 }
 
 impl ProtectedInputPolicy {
+    #[cfg(feature = "live-preview")]
     pub(crate) fn new(output_root: PathBuf, assets: Option<&Path>) -> Result<Self, Error> {
         let output_root = resolve_prospective(&output_root)?;
         let assets_root = assets.map(absolute_normalized).transpose()?;

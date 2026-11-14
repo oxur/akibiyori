@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::config::{Config, validate_base_path, validate_route};
-use crate::input::{self, ConfinedInput, ProtectedInputPolicy};
+#[cfg(feature = "live-preview")]
+use crate::input::ConfinedInput;
+use crate::input::{self, ProtectedInputPolicy};
 use crate::theme::ThemeSelection;
 
 /// Selects one site from an opt-in showcase manifest.
@@ -82,6 +84,7 @@ pub(crate) struct ShowcaseContext {
     pub theme_root: PathBuf,
 }
 
+#[cfg(feature = "live-preview")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PreviewInputs {
     pub(crate) allowed: Vec<PathBuf>,
@@ -90,6 +93,7 @@ pub(crate) struct PreviewInputs {
 
 /// Files read by showcase selection, including every sibling config and the
 /// central theme manifest's typed asset declarations.
+#[cfg(feature = "live-preview")]
 pub(crate) fn preview_inputs_with_policy(
     options: &ShowcaseOptions,
     policy: Option<&ProtectedInputPolicy>,

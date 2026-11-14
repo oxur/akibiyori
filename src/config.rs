@@ -245,6 +245,7 @@ impl Config {
                     "icon pack favicon",
                 )?;
             }
+            #[cfg(feature = "live-preview")]
             config
                 .theme
                 .preview_inputs_with_policy(&root, Some(policy))?;

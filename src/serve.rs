@@ -2578,7 +2578,7 @@ mod tests {
             !repaired_discovery
                 .confined
                 .iter()
-                .any(|input| { input.relative == PathBuf::from("themes/outside.css") })
+                .any(|input| { input.relative.as_path() == Path::new("themes/outside.css") })
         );
     }
 
