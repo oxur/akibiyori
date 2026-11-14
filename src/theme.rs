@@ -6,7 +6,8 @@ use clap::ValueEnum;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::{Error, read_icon_input};
+use crate::input::{ConfinedInput, ProtectedInputPolicy};
+use crate::{Error, read_icon_input_with_policy};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,8 +126,12 @@ impl ThemePresentation {
 impl ThemeSelection {
     /// Return the files that participate in resolving this selection. This uses
     /// the same typed manifests and relative-path rules as the build pipeline.
-    #[cfg(feature = "live-preview")]
-    pub(crate) fn preview_inputs(&self, config_root: &Path) -> Vec<PathBuf> {
+    pub(crate) fn preview_inputs_with_policy(
+        &self,
+        config_root: &Path,
+        policy: Option<&ProtectedInputPolicy>,
+    ) -> Result<Vec<ConfinedInput>, Error> {
+        self.validate()?;
         let sources: Vec<&ThemeSource> = self
             .catalog
             .as_deref()
@@ -138,9 +143,19 @@ impl ThemeSelection {
                 // Built-in themes are compiled bytes and have no filesystem inputs.
                 continue;
             };
-            let full_manifest = config_root.join(manifest_path);
-            result.push(full_manifest.clone());
-            let bytes = match read_icon_input(config_root, manifest_path, "theme manifest") {
+            result.push(ConfinedInput {
+                root: config_root.to_path_buf(),
+                relative: manifest_path.clone(),
+            });
+            if let Some(policy) = policy {
+                policy.check_confined(config_root, manifest_path, "theme manifest")?;
+            }
+            let bytes = match read_icon_input_with_policy(
+                config_root,
+                manifest_path,
+                "theme manifest",
+                policy,
+            ) {
                 Ok(bytes) => bytes,
                 Err(_) => continue,
             };
@@ -152,16 +167,37 @@ impl ThemeSelection {
             }
             let parent = manifest_path.parent().unwrap_or_else(|| Path::new(""));
             if let Some(stylesheet) = manifest.stylesheet {
-                result.push(config_root.join(parent.join(stylesheet)));
+                let path = parent.join(stylesheet);
+                if let Some(policy) = policy {
+                    policy.check_confined(config_root, &path, "theme stylesheet")?;
+                }
+                result.push(ConfinedInput {
+                    root: config_root.to_path_buf(),
+                    relative: path,
+                });
             }
             for asset in manifest.assets {
-                result.push(config_root.join(parent.join(asset.source)));
+                let path = parent.join(asset.source);
+                if let Some(policy) = policy {
+                    policy.check_confined(config_root, &path, "theme asset")?;
+                }
+                result.push(ConfinedInput {
+                    root: config_root.to_path_buf(),
+                    relative: path,
+                });
             }
             for face in manifest.font_faces {
-                result.push(config_root.join(parent.join(face.source)));
+                let path = parent.join(face.source);
+                if let Some(policy) = policy {
+                    policy.check_confined(config_root, &path, "theme font")?;
+                }
+                result.push(ConfinedInput {
+                    root: config_root.to_path_buf(),
+                    relative: path,
+                });
             }
         }
-        result
+        Ok(result)
     }
 
     pub(crate) fn is_implicit_default(&self) -> bool {
@@ -210,9 +246,32 @@ impl ThemeSelection {
         presentation_override: Option<ThemePresentation>,
         theme_key: Option<&str>,
     ) -> Result<ResolvedTheme, Error> {
+        self.resolve_with_policy(
+            config_root,
+            base_path,
+            presentation_override,
+            theme_key,
+            None,
+        )
+    }
+
+    pub(crate) fn resolve_with_policy(
+        &self,
+        config_root: &Path,
+        base_path: &str,
+        presentation_override: Option<ThemePresentation>,
+        theme_key: Option<&str>,
+        policy: Option<&ProtectedInputPolicy>,
+    ) -> Result<ResolvedTheme, Error> {
         self.validate()?;
         if self.catalog.is_some() {
-            return self.resolve_catalog(config_root, base_path, presentation_override, theme_key);
+            return self.resolve_catalog(
+                config_root,
+                base_path,
+                presentation_override,
+                theme_key,
+                policy,
+            );
         }
         self.resolve_source(
             config_root,
@@ -222,6 +281,7 @@ impl ThemeSelection {
                 .unwrap_or(&ThemeSource::Builtin("fumadocs".to_owned())),
             presentation_override,
             theme_key,
+            policy,
         )
     }
 
@@ -232,6 +292,7 @@ impl ThemeSelection {
         source: &ThemeSource,
         presentation_override: Option<ThemePresentation>,
         theme_key: Option<&str>,
+        policy: Option<&ProtectedInputPolicy>,
     ) -> Result<ResolvedTheme, Error> {
         let family_id = match source {
             ThemeSource::Builtin(name) if name == "fumadocs" => "fumadocs".to_owned(),
@@ -273,7 +334,7 @@ impl ThemeSelection {
             }
             ThemeSource::File(manifest_path) => {
                 validate_source_file(manifest_path, "theme manifest", &["json"])?;
-                let bytes = read_icon_input(config_root, manifest_path, "theme manifest")?;
+                let bytes = read_theme_input(config_root, manifest_path, "theme manifest", policy)?;
                 let manifest: ThemeManifest =
                     serde_json::from_slice(&bytes).map_err(|source| Error::Json {
                         path: config_root.join(manifest_path),
@@ -299,7 +360,13 @@ impl ThemeSelection {
             demo_default: self.demo_default.clone(),
             default_mode: self.default_mode,
         };
-        normalized.resolve_catalog(config_root, base_path, presentation_override, theme_key)
+        normalized.resolve_catalog(
+            config_root,
+            base_path,
+            presentation_override,
+            theme_key,
+            policy,
+        )
     }
 
     fn resolve_catalog(
@@ -308,6 +375,7 @@ impl ThemeSelection {
         base_path: &str,
         presentation_override: Option<ThemePresentation>,
         theme_key: Option<&str>,
+        policy: Option<&ProtectedInputPolicy>,
     ) -> Result<ResolvedTheme, Error> {
         let catalog = self.catalog.as_ref().expect("validated catalog");
         let deploy = self.deploy.as_ref().expect("validated deploy pair");
@@ -319,7 +387,7 @@ impl ThemeSelection {
         let mut family_faces: BTreeMap<String, Vec<FontRecord>> = BTreeMap::new();
         for source in catalog {
             let (family_id, manifest, stylesheet, assets, faces) =
-                load_catalog_family(config_root, source)?;
+                load_catalog_family(config_root, source, policy)?;
             if !family_ids.insert(family_id.clone()) {
                 return Err(Error::Invalid(format!(
                     "duplicate theme family id {family_id:?}"
@@ -611,7 +679,11 @@ impl ThemeSelection {
 
 const GEIST_FONT_FACE: &str = "@font-face {\n  font-family: Geist;\n  font-style: normal;\n  font-weight: 100 900;\n  font-display: swap;\n  src: url(\"../fonts/geist-latin.woff2\") format(\"woff2\");\n  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;\n}\n@font-face {\n  font-family: \"Geist Fallback\";\n  src: local(Arial);\n  ascent-override: 95.94%;\n  descent-override: 28.16%;\n  line-gap-override: 0%;\n  size-adjust: 104.76%;\n}\n";
 const JETBRAINS_FONT_FACE: &str = "@font-face {\n  font-family: \"JetBrains Mono\";\n  font-style: normal;\n  font-weight: 100 800;\n  font-display: swap;\n  src: url(\"../fonts/jetbrains-mono-latin.woff2\") format(\"woff2\");\n  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;\n}\n@font-face {\n  font-family: \"JetBrains Mono Fallback\";\n  src: local(Arial);\n  ascent-override: 75.79%;\n  descent-override: 22.29%;\n  line-gap-override: 0%;\n  size-adjust: 134.59%;\n}\n";
-fn load_catalog_family(root: &Path, source: &ThemeSource) -> Result<LoadedThemeFamily, Error> {
+fn load_catalog_family(
+    root: &Path,
+    source: &ThemeSource,
+    policy: Option<&ProtectedInputPolicy>,
+) -> Result<LoadedThemeFamily, Error> {
     match source {
         ThemeSource::Builtin(name) if name == "fumadocs" => {
             Ok(("fumadocs".into(), None, None, Vec::new(), Vec::new()))
@@ -620,6 +692,7 @@ fn load_catalog_family(root: &Path, source: &ThemeSource) -> Result<LoadedThemeF
             root,
             Path::new("examples/observatory/themes/neutral-example/theme.json"),
             true,
+            policy,
         ),
         ThemeSource::Builtin(name) if name == "house" => {
             let bytes = include_bytes!("../theme/profiles/house.json");
@@ -767,18 +840,19 @@ fn load_catalog_family(root: &Path, source: &ThemeSource) -> Result<LoadedThemeF
         ThemeSource::Builtin(name) => Err(Error::Invalid(format!(
             "unsupported built-in theme {name:?}"
         ))),
-        ThemeSource::File(path) => load_catalog_manifest(root, path, false),
+        ThemeSource::File(path) => load_catalog_manifest(root, path, false, policy),
     }
 }
 fn load_catalog_manifest(
     root: &Path,
     path: &Path,
     bundled: bool,
+    policy: Option<&ProtectedInputPolicy>,
 ) -> Result<LoadedThemeFamily, Error> {
     let bytes = if bundled {
         include_bytes!("../examples/observatory/themes/neutral-example/theme.json").to_vec()
     } else {
-        read_icon_input(root, path, "theme manifest")?
+        read_theme_input(root, path, "theme manifest", policy)?
     };
     let manifest: ThemeManifest = serde_json::from_slice(&bytes).map_err(|source| {
         if bundled {
@@ -807,7 +881,7 @@ fn load_catalog_manifest(
                         .to_vec(),
                 )
             } else {
-                read_icon_input(root, &parent.join(p), "theme stylesheet")
+                read_theme_input(root, &parent.join(p), "theme stylesheet", policy)
             }
         })
         .transpose()?;
@@ -820,13 +894,13 @@ fn load_catalog_manifest(
                     "bundled theme assets are not supported".into(),
                 ));
             } else {
-                read_icon_input(root, &parent.join(&asset.source), "theme asset")?
+                read_theme_input(root, &parent.join(&asset.source), "theme asset", policy)?
             },
         ));
     }
     let mut faces = Vec::new();
     for face in &manifest.font_faces {
-        let source_bytes = read_icon_input(root, &parent.join(&face.source), "font face")?;
+        let source_bytes = read_theme_input(root, &parent.join(&face.source), "font face", policy)?;
         let extension = face
             .source
             .extension()
@@ -842,6 +916,15 @@ fn load_catalog_manifest(
         });
     }
     Ok((id, Some(manifest), css, assets, faces))
+}
+
+fn read_theme_input(
+    root: &Path,
+    relative: &Path,
+    label: &str,
+    policy: Option<&ProtectedInputPolicy>,
+) -> Result<Vec<u8>, Error> {
+    read_icon_input_with_policy(root, relative, label, policy)
 }
 
 fn embedded_pacific_font(

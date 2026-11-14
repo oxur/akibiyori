@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::config::{Config, validate_base_path, validate_route};
+use crate::input::{self, ConfinedInput, ProtectedInputPolicy};
 use crate::theme::ThemeSelection;
 
 /// Selects one site from an opt-in showcase manifest.
@@ -81,28 +82,65 @@ pub(crate) struct ShowcaseContext {
     pub theme_root: PathBuf,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PreviewInputs {
+    pub(crate) allowed: Vec<PathBuf>,
+    pub(crate) confined: Vec<ConfinedInput>,
+}
+
 /// Files read by showcase selection, including every sibling config and the
 /// central theme manifest's typed asset declarations.
-#[cfg(feature = "live-preview")]
-pub(crate) fn preview_inputs(options: &ShowcaseOptions) -> Vec<PathBuf> {
-    let mut paths = vec![options.manifest.clone()];
+pub(crate) fn preview_inputs_with_policy(
+    options: &ShowcaseOptions,
+    policy: Option<&ProtectedInputPolicy>,
+) -> Result<PreviewInputs, Error> {
+    if let Some(policy) = policy {
+        policy.check_allowed(&options.manifest, "showcase manifest")?;
+    }
+    let mut inputs = PreviewInputs {
+        allowed: vec![options.manifest.clone()],
+        confined: Vec::new(),
+    };
+    if input::ensure_regular_file(&options.manifest, "showcase manifest").is_err() {
+        return Ok(inputs);
+    }
     let Ok(bytes) = fs::read(&options.manifest) else {
-        return paths;
+        return Ok(inputs);
     };
     let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
-        return paths;
+        return Ok(inputs);
     };
-    let root = manifest_root(&options.manifest).unwrap_or_else(|_| PathBuf::from("."));
-    paths.extend(
-        manifest
-            .sites
-            .into_iter()
-            .map(|site| root.join(site.config)),
-    );
-    if let Some(theme) = manifest.theme {
-        paths.extend(theme.preview_inputs(&root));
+    if manifest.version != 1
+        || manifest.theme.is_some() != manifest.theme_scope.is_some()
+        || manifest
+            .theme_scope
+            .as_deref()
+            .is_some_and(|scope| crate::theme::validate_theme_id(scope).is_err())
+        || manifest
+            .theme
+            .as_ref()
+            .is_some_and(|theme| theme.validate().is_err())
+    {
+        return Ok(inputs);
     }
-    paths
+    let root = manifest_root(&options.manifest).unwrap_or_else(|_| PathBuf::from("."));
+    for site in manifest.sites {
+        let config = if site.config.is_absolute() {
+            site.config
+        } else {
+            root.join(site.config)
+        };
+        if let Some(policy) = policy {
+            policy.check_config_path(&config)?;
+        }
+        inputs.allowed.push(config);
+    }
+    if let Some(theme) = manifest.theme {
+        inputs
+            .confined
+            .extend(theme.preview_inputs_with_policy(&root, policy)?);
+    }
+    Ok(inputs)
 }
 #[derive(Debug, Serialize)]
 struct PublicLink {
@@ -136,7 +174,16 @@ pub(crate) fn load_and_project(
     current_root: &Path,
     base_path: &str,
     expected_sites: Option<&[String]>,
+    policy: Option<&ProtectedInputPolicy>,
 ) -> Result<ShowcaseContext, Error> {
+    if let Some(policy) = policy {
+        policy.check_allowed(&options.manifest, "showcase manifest")?;
+    }
+    input::ensure_regular_file(&options.manifest, "showcase manifest")?;
+    if let Some(policy) = policy {
+        policy.check_allowed(&options.manifest, "showcase manifest")?;
+    }
+    input::ensure_regular_file(&options.manifest, "showcase manifest")?;
     let bytes =
         fs::read(&options.manifest).map_err(|error| Error::read(&options.manifest, error))?;
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|source| Error::Json {
@@ -202,7 +249,7 @@ pub(crate) fn load_and_project(
         } else {
             manifest_root.join(&site.config)
         };
-        let (config, root) = Config::load(&config_path)?;
+        let (config, root) = Config::load_with_policy(&config_path, policy)?;
         let config_file =
             fs::canonicalize(&config_path).map_err(|error| Error::read(&config_path, error))?;
         let input_root = canonicalize_input_root(&root)?;

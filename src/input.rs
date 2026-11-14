@@ -1,8 +1,9 @@
 //! Bounded, source-order-preserving contract input readers.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use serde::de::{self, Deserialize, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, value::RawValue};
@@ -15,6 +16,228 @@ const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 const MAX_NODES: usize = 1_000_000;
 const MAX_SCALAR_BYTES: usize = 4 * 1024 * 1024;
+
+/// Preview-only boundary for original authored inputs. It is deliberately
+/// carried through generation options rather than inferred from a generation
+/// output directory, which is itself inside the managed preview root.
+#[derive(Debug, Clone)]
+pub(crate) struct ProtectedInputPolicy {
+    output_root: PathBuf,
+    assets_root: Option<PathBuf>,
+}
+
+/// Original logical requests retained for recovery. Filesystem identities and
+/// observations are intentionally absent; those are rebuilt on every refresh.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct InputDeclarations {
+    pub(crate) allowed: BTreeSet<PathBuf>,
+    pub(crate) confined: BTreeSet<ConfinedInput>,
+    pub(crate) asset_roots: BTreeSet<PathBuf>,
+    pub(crate) errors: BTreeMap<PathBuf, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ConfinedInput {
+    pub(crate) root: PathBuf,
+    pub(crate) relative: PathBuf,
+}
+
+impl InputDeclarations {
+    pub(crate) fn union(&self, other: &Self) -> Self {
+        let mut combined = self.clone();
+        combined.allowed.extend(other.allowed.iter().cloned());
+        combined.confined.extend(other.confined.iter().cloned());
+        combined
+            .asset_roots
+            .extend(other.asset_roots.iter().cloned());
+        combined.errors.extend(other.errors.clone());
+        combined
+    }
+}
+
+impl ProtectedInputPolicy {
+    pub(crate) fn new(output_root: PathBuf, assets: Option<&Path>) -> Result<Self, Error> {
+        let output_root = resolve_prospective(&output_root)?;
+        let assets_root = assets.map(absolute_normalized).transpose()?;
+        let assets_root = if let Some(assets_root) = assets_root {
+            let physical = resolve_prospective(&assets_root)?;
+            if physical.starts_with(&output_root) || output_root.starts_with(&physical) {
+                return Err(Error::Invalid(
+                    "preview assets and output trees must not overlap".into(),
+                ));
+            }
+            Some(physical)
+        } else {
+            None
+        };
+        Ok(Self {
+            output_root,
+            assets_root,
+        })
+    }
+
+    pub(crate) fn check_allowed(&self, path: &Path, label: &str) -> Result<(), Error> {
+        let lexical = absolute_normalized(path)?;
+        self.reject_output_path(&lexical, label)?;
+        let physical = resolve_prospective(&lexical)?;
+        self.reject_output_path(&physical, label)
+    }
+
+    /// Check a confined input without resolving through a forbidden link.
+    /// The existing trusted reader will reject such a link; this method only
+    /// ensures that the authored spelling itself is outside managed output.
+    pub(crate) fn check_confined(
+        &self,
+        root: &Path,
+        relative: &Path,
+        label: &str,
+    ) -> Result<(), Error> {
+        let mut path = absolute_normalized(root)?;
+        self.reject_output_path(&path, label)?;
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Err(Error::Invalid(format!(
+                    "{label} path must be relative and contain only normal components"
+                )));
+            };
+            path.push(name);
+            self.reject_output_path(&path, label)?;
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => return Ok(()),
+                Ok(_) => {
+                    let physical = path
+                        .canonicalize()
+                        .map_err(|error| Error::read(&path, error))?;
+                    self.reject_output_path(&physical, label)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.check_allowed(&path, label)?;
+                    return Ok(());
+                }
+                Err(error) => return Err(Error::read(&path, error)),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_config_path(&self, path: &Path) -> Result<(), Error> {
+        self.check_allowed(path, "config input")?;
+        let config = absolute_normalized(path)?;
+        if let Some(assets) = &self.assets_root {
+            let config_physical = resolve_prospective(&config)?;
+            if config_physical.starts_with(assets) {
+                return Err(Error::Invalid(
+                    "preview assets cannot contain a config input tree".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn reject_output_path(&self, path: &Path, label: &str) -> Result<(), Error> {
+        if path.starts_with(&self.output_root) {
+            Err(Error::Invalid(format!(
+                "{label} cannot be read from managed preview output: {}",
+                path.display()
+            )))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn ensure_regular_file(path: &Path, label: &str) -> Result<(), Error> {
+    let metadata = fs::metadata(path).map_err(|error| Error::read(path, error))?;
+    if metadata.is_file() {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "{label} must be a regular file: {}",
+            path.display()
+        )))
+    }
+}
+
+fn absolute_normalized(path: &Path) -> Result<PathBuf, Error> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| {
+                Error::Invalid(format!("failed to resolve current directory: {error}"))
+            })?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(name) => normalized.push(name),
+        }
+    }
+    Ok(normalized)
+}
+
+/// Resolve an existing or missing leaf through all existing symlink ancestors.
+/// This is used only to compare a candidate with the managed preview root.
+fn resolve_prospective(path: &Path) -> Result<PathBuf, Error> {
+    resolve_prospective_inner(&absolute_normalized(path)?, 32)
+}
+
+fn resolve_prospective_inner(path: &Path, links_left: usize) -> Result<PathBuf, Error> {
+    if links_left == 0 {
+        return Err(Error::Invalid(format!(
+            "too many symbolic links while resolving input {}",
+            path.display()
+        )));
+    }
+    if let Ok(canonical) = path.canonicalize() {
+        return Ok(canonical);
+    }
+    let mut ancestor = path;
+    let mut suffix = VecDeque::new();
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target =
+                    fs::read_link(ancestor).map_err(|error| Error::read(ancestor, error))?;
+                let mut resolved = if target.is_absolute() {
+                    target
+                } else {
+                    ancestor.parent().unwrap_or(Path::new("/")).join(target)
+                };
+                for name in &suffix {
+                    resolved.push(name);
+                }
+                return resolve_prospective_inner(&absolute_normalized(&resolved)?, links_left - 1);
+            }
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = ancestor.file_name() else {
+                    return Err(Error::read(path, error));
+                };
+                suffix.push_front(name.to_os_string());
+                let Some(parent) = ancestor.parent() else {
+                    return Err(Error::read(path, error));
+                };
+                ancestor = parent;
+            }
+            Err(error) => return Err(Error::read(ancestor, error)),
+        }
+    }
+    let mut physical = ancestor
+        .canonicalize()
+        .map_err(|error| Error::read(ancestor, error))?;
+    for name in suffix {
+        physical.push(name);
+    }
+    Ok(physical)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputFormat {
@@ -38,6 +261,7 @@ const DEFAULT_LIMITS: Limits = Limits {
 };
 
 pub(crate) fn read_contract(path: &Path) -> Result<Value, Error> {
+    ensure_regular_file(path, "OpenAPI contract input")?;
     let file = std::fs::File::open(path).map_err(|error| Error::read(path, error))?;
     let mut bytes = Vec::new();
     file.take((DEFAULT_LIMITS.bytes + 1) as u64)
@@ -675,9 +899,23 @@ fn yaml_error(path: &Path, marker: Marker, message: impl std::fmt::Display) -> E
 
 #[cfg(test)]
 mod tests {
-    use super::{Limits, parse_json, parse_yaml};
+    use super::{Limits, parse_json, parse_yaml, read_contract};
     use serde_json::Value;
     use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn contract_reader_rejects_fifo_before_opening_it() {
+        let temp = tempfile::tempdir().expect("contract FIFO fixture");
+        let fifo = temp.path().join("contract.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run host mkfifo utility");
+        assert!(status.success(), "create actual FIFO contract");
+        let error = read_contract(&fifo).expect_err("FIFO is not a regular contract file");
+        assert!(error.to_string().contains("regular file"));
+    }
 
     #[test]
     fn ordered_yaml_retains_strings_and_exact_large_numbers() {

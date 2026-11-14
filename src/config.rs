@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::input::{self, ProtectedInputPolicy};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -200,6 +201,17 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<(Self, PathBuf), Error> {
+        Self::load_with_policy(path, None)
+    }
+
+    pub(crate) fn load_with_policy(
+        path: &Path,
+        policy: Option<&ProtectedInputPolicy>,
+    ) -> Result<(Self, PathBuf), Error> {
+        if let Some(policy) = policy {
+            policy.check_config_path(path)?;
+        }
+        input::ensure_regular_file(path, "config input")?;
         let bytes = std::fs::read(path).map_err(|error| Error::read(path, error))?;
         let text = std::str::from_utf8(&bytes).map_err(|error| {
             Error::Invalid(format!("config {} is not UTF-8: {error}", path.display()))
@@ -213,6 +225,30 @@ impl Config {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
+        if let Some(policy) = policy {
+            for contract in &config.contracts {
+                policy.check_allowed(&root.join(&contract.path), "OpenAPI contract input")?;
+            }
+            for page in &config.pages {
+                policy.check_allowed(&root.join(&page.source), "authored Markdown input")?;
+            }
+            if let Some(icon) = &config.brand_icon {
+                policy.check_confined(&root, icon, "brand icon")?;
+            }
+            if let Some(pack) = &config.icon_pack {
+                for (name, _) in crate::icons::PNG_FILES {
+                    policy.check_confined(&root, &pack.directory.join(name), "icon pack image")?;
+                }
+                policy.check_confined(
+                    &root,
+                    &pack.directory.join("favicon.ico"),
+                    "icon pack favicon",
+                )?;
+            }
+            config
+                .theme
+                .preview_inputs_with_policy(&root, Some(policy))?;
+        }
         Ok((config, root))
     }
 

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{Config, validate_base_path};
+use crate::input::ProtectedInputPolicy;
 use crate::{BuildOptions, Error, GenerationOptions};
 
 const STATE: &str = ".akibiyori-preview-state";
@@ -68,10 +69,11 @@ impl OutputSession {
         build: &BuildOptions,
         assets: Option<&Path>,
         generation: &GenerationOptions,
+        protected_inputs: &ProtectedInputPolicy,
     ) -> Result<Self, Error> {
         validate_base_path(&build.base_path)?;
         let root = resolve_prospective(requested_root)?;
-        validate_boundaries(build, &root, assets, generation)?;
+        validate_boundaries(build, &root, assets, generation, protected_inputs)?;
 
         let root_existed = preflight_root(&root)?;
         if !root_existed {
@@ -560,6 +562,7 @@ fn validate_boundaries(
     output: &Path,
     assets: Option<&Path>,
     generation: &GenerationOptions,
+    protected_inputs: &ProtectedInputPolicy,
 ) -> Result<(), Error> {
     let config_path = absolute(&build.config)?;
     let config = config_path
@@ -570,55 +573,66 @@ fn validate_boundaries(
         &config,
         "preview output cannot contain the config input",
     )?;
-    if let Ok((selection, input_root)) = Config::load(&build.config) {
-        let mut inputs = selection
-            .contracts
-            .iter()
-            .map(|entry| &entry.path)
-            .chain(selection.pages.iter().map(|entry| &entry.source))
-            .map(|path| input_root.join(path))
-            .collect::<Vec<_>>();
-        if let Some(icon) = &selection.brand_icon {
-            inputs.push(input_root.join(icon));
+    let (selection, input_root) = Config::load_with_policy(&build.config, Some(protected_inputs))?;
+    let allowed_inputs = selection
+        .contracts
+        .iter()
+        .map(|entry| &entry.path)
+        .chain(selection.pages.iter().map(|entry| &entry.source))
+        .map(|path| input_root.join(path))
+        .collect::<Vec<_>>();
+    for input in allowed_inputs {
+        reject_allowed_input(output, &input, "authored input")?;
+    }
+    let mut confined_inputs = Vec::new();
+    if let Some(icon) = &selection.brand_icon {
+        confined_inputs.push(crate::input::ConfinedInput {
+            root: input_root.clone(),
+            relative: icon.clone(),
+        });
+    }
+    if let Some(pack) = &selection.icon_pack {
+        for (name, _) in crate::icons::PNG_FILES {
+            confined_inputs.push(crate::input::ConfinedInput {
+                root: input_root.clone(),
+                relative: pack.directory.join(name),
+            });
         }
-        if let Some(pack) = &selection.icon_pack {
-            for (name, _) in crate::icons::PNG_FILES {
-                inputs.push(input_root.join(&pack.directory).join(name));
-            }
-            inputs.push(input_root.join(&pack.directory).join("favicon.ico"));
-        }
-        inputs.extend(selection.theme.preview_inputs(&input_root));
-        for input in inputs {
-            let lexical = absolute(&input)?;
-            reject_containment(
-                output,
-                &lexical,
-                "preview output cannot contain an authored input",
-            )?;
-            if let Ok(canonical) = lexical.canonicalize() {
-                reject_containment(
-                    output,
-                    &canonical,
-                    "preview output cannot contain an authored input",
-                )?;
-            }
-        }
+        confined_inputs.push(crate::input::ConfinedInput {
+            root: input_root.clone(),
+            relative: pack.directory.join("favicon.ico"),
+        });
+    }
+    confined_inputs.extend(
+        selection
+            .theme
+            .preview_inputs_with_policy(&input_root, Some(protected_inputs))?,
+    );
+    for input in confined_inputs {
+        protected_inputs.check_confined(&input.root, &input.relative, "confined authored input")?;
+        reject_containment(
+            output,
+            &absolute(&input.root.join(input.relative))?,
+            "preview output cannot contain an authored input",
+        )?;
     }
     if let Some(showcase) = generation.preview_showcase() {
-        for input in crate::showcase::preview_inputs(showcase) {
-            let lexical = absolute(&input)?;
+        let showcase_inputs =
+            crate::showcase::preview_inputs_with_policy(showcase, Some(protected_inputs))?;
+        for input in showcase_inputs.allowed {
+            reject_allowed_input(output, &input, "showcase input")?;
+        }
+        for input in showcase_inputs.confined {
+            protected_inputs.check_confined(
+                &input.root,
+                &input.relative,
+                "showcase theme input",
+            )?;
             reject_containment(
                 output,
-                &lexical,
+                &absolute(&input.root.join(input.relative))?,
                 "preview output cannot contain a showcase input",
             )?;
-            if let Ok(canonical) = lexical.canonicalize() {
-                reject_containment(
-                    output,
-                    &canonical,
-                    "preview output cannot contain a showcase input",
-                )?;
-            }
         }
     }
     if let Some(assets) = assets {
@@ -636,6 +650,23 @@ fn validate_boundaries(
                 "preview assets cannot contain the config tree".into(),
             ));
         }
+    }
+    Ok(())
+}
+
+fn reject_allowed_input(output: &Path, input: &Path, label: &str) -> Result<(), Error> {
+    let lexical = absolute(input)?;
+    reject_containment(
+        output,
+        &lexical,
+        &format!("preview output cannot contain a {label}"),
+    )?;
+    if let Ok(canonical) = lexical.canonicalize() {
+        reject_containment(
+            output,
+            &canonical,
+            &format!("preview output cannot contain a {label}"),
+        )?;
     }
     Ok(())
 }

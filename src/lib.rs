@@ -49,9 +49,16 @@ pub struct GenerationOptions {
     theme_mode: Option<ThemePresentation>,
     showcase: Option<ShowcaseOptions>,
     showcase_expected_sites: Option<Vec<String>>,
+    protected_inputs: Option<input::ProtectedInputPolicy>,
 }
 
 impl GenerationOptions {
+    #[cfg(feature = "live-preview")]
+    pub(crate) fn with_protected_inputs(mut self, policy: input::ProtectedInputPolicy) -> Self {
+        self.protected_inputs = Some(policy);
+        self
+    }
+
     #[cfg(feature = "live-preview")]
     pub(crate) fn preview_showcase(&self) -> Option<&ShowcaseOptions> {
         self.showcase.as_ref()
@@ -312,7 +319,13 @@ fn generate_internal(
             "showcase expected-site set requires a showcase context".to_owned(),
         ));
     }
-    let (config, config_root) = Config::load(config_path)?;
+    if let Some(policy) = &options.protected_inputs {
+        policy.check_config_path(config_path)?;
+    }
+    let (config, config_root) = match options.protected_inputs.as_ref() {
+        Some(policy) => Config::load_with_policy(config_path, Some(policy))?,
+        None => Config::load(config_path)?,
+    };
     let showcase_context = options
         .showcase
         .as_ref()
@@ -323,6 +336,7 @@ fn generate_internal(
                 &config_root,
                 base_path,
                 options.showcase_expected_sites.as_deref(),
+                options.protected_inputs.as_ref(),
             )
         })
         .transpose()?;
@@ -348,22 +362,37 @@ fn generate_internal(
             )
         })
     });
-    let theme = selected_theme.resolve(
-        theme_root,
-        base_path,
-        options.theme_mode,
-        theme_key.as_deref(),
-    )?;
+    let theme = match options.protected_inputs.as_ref() {
+        Some(policy) => selected_theme.resolve_with_policy(
+            theme_root,
+            base_path,
+            options.theme_mode,
+            theme_key.as_deref(),
+            Some(policy),
+        )?,
+        None => selected_theme.resolve(
+            theme_root,
+            base_path,
+            options.theme_mode,
+            theme_key.as_deref(),
+        )?,
+    };
     let theme_data = theme.data_json()?;
     let brand_icon = config
         .brand_icon
         .as_deref()
-        .map(|path| read_brand_icon(&config_root, path))
+        .map(|path| read_brand_icon(&config_root, path, options.protected_inputs.as_ref()))
         .transpose()?;
     let contracts = config
         .contracts
         .iter()
-        .map(|contract| Contract::load(contract, &config_root))
+        .map(|contract| {
+            if let Some(policy) = &options.protected_inputs {
+                policy
+                    .check_allowed(&config_root.join(&contract.path), "OpenAPI contract input")?;
+            }
+            Contract::load(contract, &config_root)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     ensure_unique_operations(&contracts)?;
 
@@ -391,6 +420,10 @@ fn generate_internal(
             )));
         }
         let source_path = config_root.join(&page.source);
+        if let Some(policy) = &options.protected_inputs {
+            policy.check_allowed(&source_path, "authored Markdown input")?;
+        }
+        input::ensure_regular_file(&source_path, "authored Markdown input")?;
         let bytes =
             std::fs::read(&source_path).map_err(|error| Error::read(&source_path, error))?;
         let body = std::str::from_utf8(&bytes).map_err(|error| {
@@ -515,6 +548,7 @@ fn generate_internal(
             &config.title,
             base_path,
             context.has_home,
+            options.protected_inputs.as_ref(),
         )?);
     }
     files.extend(theme.files.into_iter().map(|file| PendingFile {
@@ -750,8 +784,15 @@ fn strip_frontmatter<'a>(body: &'a str, path: &Path) -> Result<&'a str, Error> {
     )))
 }
 
-fn read_brand_icon(root: &Path, relative: &Path) -> Result<Vec<u8>, Error> {
-    let contents = read_icon_input(root, relative, "brand icon")?;
+fn read_brand_icon(
+    root: &Path,
+    relative: &Path,
+    policy: Option<&input::ProtectedInputPolicy>,
+) -> Result<Vec<u8>, Error> {
+    let contents = match policy {
+        Some(policy) => read_icon_input_with_policy(root, relative, "brand icon", Some(policy))?,
+        None => read_icon_input(root, relative, "brand icon")?,
+    };
     if !contents.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(Error::Invalid(
             "brand icon input must have the PNG signature".to_owned(),
@@ -761,6 +802,18 @@ fn read_brand_icon(root: &Path, relative: &Path) -> Result<Vec<u8>, Error> {
 }
 
 fn read_icon_input(root: &Path, relative: &Path, label: &str) -> Result<Vec<u8>, Error> {
+    read_icon_input_with_policy(root, relative, label, None)
+}
+
+pub(crate) fn read_icon_input_with_policy(
+    root: &Path,
+    relative: &Path,
+    label: &str,
+    policy: Option<&input::ProtectedInputPolicy>,
+) -> Result<Vec<u8>, Error> {
+    if let Some(policy) = policy {
+        policy.check_confined(root, relative, label)?;
+    }
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
     } else {

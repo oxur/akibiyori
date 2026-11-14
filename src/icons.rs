@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use crate::config::IconPack;
-use crate::{Error, PendingFile, read_icon_input, serialize_json};
+use crate::input::ProtectedInputPolicy;
+use crate::{Error, PendingFile, read_icon_input_with_policy, serialize_json};
 
 // Fixed filenames keep head links and the public output collision checks in sync.
 pub(crate) const PNG_FILES: [(&str, u32); 7] = [
@@ -27,11 +28,12 @@ pub(crate) fn files(
     title: &str,
     base_path: &str,
     has_home: bool,
+    policy: Option<&ProtectedInputPolicy>,
 ) -> Result<Vec<PendingFile>, Error> {
     let mut files = Vec::new();
     for (name, size) in PNG_FILES {
         let relative = pack.directory.join(name);
-        let contents = read_icon_input(root, &relative, "icon pack")?;
+        let contents = read_icon_input_with_policy(root, &relative, "icon pack", policy)?;
         // Check the PNG header and advertised dimensions, not a full image decode.
         let valid = contents.starts_with(b"\x89PNG\r\n\x1a\n")
             && contents.get(8..16) == Some(b"\0\0\0\rIHDR")
@@ -49,7 +51,7 @@ pub(crate) fn files(
         });
     }
     let relative = pack.directory.join("favicon.ico");
-    let contents = read_icon_input(root, &relative, "icon pack")?;
+    let contents = read_icon_input_with_policy(root, &relative, "icon pack", policy)?;
     validate_ico(&contents)?;
     files.push(PendingFile {
         path: "favicon.ico".into(),

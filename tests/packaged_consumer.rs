@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -28,6 +28,108 @@ struct InstalledPreview {
     child: Option<Child>,
     lines: mpsc::Receiver<String>,
     reader: Option<JoinHandle<()>>,
+}
+
+struct LibraryPreview {
+    child: Option<Child>,
+    input: Option<ChildStdin>,
+    lines: mpsc::Receiver<String>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl LibraryPreview {
+    fn start(mut command: Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start external packaged-library preview consumer");
+        let input = child.stdin.take().expect("preview control stdin");
+        let stdout = child.stdout.take().expect("preview event stdout");
+        let (sender, lines) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|count| count > 0) {
+                if sender.send(line.clone()).is_err() {
+                    break;
+                }
+                line.clear();
+            }
+        });
+        Self {
+            child: Some(child),
+            input: Some(input),
+            lines,
+            reader: Some(reader),
+        }
+    }
+
+    fn wait_line(&self, expected: &str) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(remaining)
+                .unwrap_or_else(|error| panic!("expected {expected} from preview: {error}"));
+            if line.starts_with(expected) {
+                return line;
+            }
+            assert!(
+                !line.starts_with("PREVIEW_ERROR "),
+                "external preview failed: {line}"
+            );
+        }
+    }
+
+    fn ready_url(&self) -> String {
+        self.wait_line("READY ")[6..].trim().to_owned()
+    }
+
+    fn stop(mut self) {
+        let input = self.input.as_mut().expect("preview stdin remains open");
+        writeln!(input, "cancel").expect("send public preview cancellation");
+        input.flush().expect("flush public preview cancellation");
+        let child = self.child.as_mut().expect("preview process is present");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if child
+                .try_wait()
+                .expect("poll packaged preview process")
+                .is_some()
+            {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("public PreviewControl cancellation did not stop the preview");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let status = child.wait().expect("collect packaged preview status");
+        self.child.take();
+        assert!(
+            status.success(),
+            "library preview exits cleanly after cancellation"
+        );
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("preview event reader finishes");
+        }
+    }
+}
+
+impl Drop for LibraryPreview {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
 }
 
 impl InstalledPreview {
@@ -660,14 +762,10 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         let (headers, body) = installed_http_get(&url, route);
         assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
         assert!(String::from_utf8_lossy(&body).contains("Weather"));
-        let asset_path = format!(
-            "{}assets/download.csv",
-            if let Some(prefix) = prefix {
-                format!("{prefix}/")
-            } else {
-                String::new()
-            }
-        );
+        let asset_path = match prefix {
+            Some(prefix) => format!("{prefix}/assets/download.csv"),
+            None => "/assets/download.csv".into(),
+        };
         let (asset_headers, asset_body) = installed_http_get(&url, &asset_path);
         assert!(asset_headers.starts_with("HTTP/1.1 200"), "{asset_headers}");
         assert_eq!(asset_body, b"packaged,preview\n");
@@ -987,7 +1085,9 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         .replace('"', "\\\"");
     fs::write(
         library_consumer.join("Cargo.toml"),
-        format!("[package]\nname = \"packaged-library-consumer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nakibiyori = {{ path = \"{package_path}\" }}\n"),
+        format!(
+            "[package]\nname = \"packaged-library-consumer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"packaged-library-consumer\"\npath = \"src/main.rs\"\n\n[[bin]]\nname = \"packaged-preview-consumer\"\npath = \"src/preview.rs\"\n\n[dependencies]\nakibiyori = {{ path = \"{package_path}\", features = [\"live-preview\"] }}\n"
+        ),
     )
     .unwrap();
     fs::write(
@@ -995,6 +1095,11 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         "use std::path::Path;\nfn main() { let report = akibiyori::generate(Path::new(std::env::args().nth(1).as_deref().unwrap()), Path::new(std::env::args().nth(2).as_deref().unwrap()), \"\").unwrap(); assert_eq!(report.authored_pages, 3); assert_eq!(report.operation_pages, 1); assert_eq!(report.model_pages, 1); println!(\"{} {} {}\", report.authored_pages, report.operation_pages, report.model_pages); }\n",
     )
     .unwrap();
+    fs::copy(
+        manifest_dir.join("tests/fixtures/packaged_preview.rs"),
+        library_consumer.join("src/preview.rs"),
+    )
+    .expect("copy the public API preview consumer into its external crate");
     checked(
         Command::new(cargo())
             .args(["generate-lockfile", "--offline"])
@@ -1007,7 +1112,14 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
     let library_output = library_consumer.join("target/generated-source");
     let mut library_run = Command::new(cargo());
     library_run
-        .args(["run", "--locked", "--offline", "--"])
+        .args([
+            "run",
+            "--locked",
+            "--offline",
+            "--bin",
+            "packaged-library-consumer",
+            "--",
+        ])
         .arg(site_source.join("config.json"))
         .arg(&library_output)
         .current_dir(&library_consumer)
@@ -1032,9 +1144,95 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
     let (library_source_files, library_source_bytes) = inventory(&library_output);
     assert!(library_source_files >= 20);
 
+    let preview_target = cargo_target.join("library-consumer");
+    let preview_build = Command::new(cargo())
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--bin",
+            "packaged-preview-consumer",
+            "--message-format=json-render-diagnostics",
+        ])
+        .current_dir(&library_consumer)
+        .env("CARGO_TARGET_DIR", &preview_target)
+        .output()
+        .expect("build external library preview consumer");
+    let preview_build = checked(
+        preview_build,
+        "build external packaged-library preview consumer",
+    );
+    let preview_binary = String::from_utf8_lossy(&preview_build.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|message| {
+            (message["reason"] == "compiler-artifact"
+                && message["target"]["name"] == "packaged-preview-consumer")
+                .then(|| message["executable"].as_str().map(PathBuf::from))
+                .flatten()
+        })
+        .expect("resolve external preview executable from Cargo compiler-artifact JSON");
+
     let moved_source = extract_root.join(format!("{package_stem}-unavailable"));
     fs::rename(&package_source, &moved_source)
         .expect("move only test-owned extracted package tree");
+    let mut library_previews = Vec::new();
+    for (name, base_path, route) in [
+        ("root", "", "/"),
+        ("prefix", "/package-prefix", "/package-prefix/"),
+    ] {
+        let preview_output = external
+            .join("target")
+            .join(format!("library-preview-{name}"));
+        let mut command = Command::new(&preview_binary);
+        command
+            .arg(site_source.join("config.json"))
+            .arg(&preview_output)
+            .arg(base_path)
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("COBALT")
+            .env_remove("PAGEFIND")
+            .env_remove("PAGEFIND_UNSTABLE_INDEX_CHUNK_SIZE")
+            .current_dir(&external);
+        let preview = LibraryPreview::start(command);
+        let url = preview.ready_url();
+        assert!(url.ends_with(route), "library preview Ready URL: {url}");
+        let (headers, body) = installed_http_get(&url, route);
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        assert!(String::from_utf8_lossy(&body).contains("Weather"));
+        let page = site_source.join("content/index.md");
+        let original = fs::read(&page).expect("read public starter page");
+        let marker = format!("\n\n## External library preview edit {name}\n");
+        let mut changed = original.clone();
+        changed.extend_from_slice(marker.as_bytes());
+        fs::write(&page, changed).expect("write live library-consumer input change");
+        let rebuilt = preview.wait_line("REBUILT");
+        assert!(rebuilt.starts_with("REBUILT"));
+        let (rebuilt_headers, rebuilt_body) = installed_http_get(&url, route);
+        assert!(
+            rebuilt_headers.starts_with("HTTP/1.1 200"),
+            "{rebuilt_headers}"
+        );
+        assert!(
+            String::from_utf8_lossy(&rebuilt_body)
+                .contains(&format!("External library preview edit {name}"))
+        );
+        fs::write(&page, original).expect("restore public starter input");
+        preview.wait_line("REBUILT");
+        preview.stop();
+        library_previews.push(json!({
+            "kind": name,
+            "url": url,
+            "output": preview_output,
+            "binary": preview_binary.clone(),
+            "binary_sha256": sha256(&preview_binary),
+            "outside_checkout": true,
+            "outside_extracted_package_at_execution": true,
+            "native_tools_on_path": false,
+            "watched_edit_rebuilt": true,
+            "public_control_cancel_joined": true,
+        }));
+    }
     let independence_output = external.join("target/after-extracted-source-moved");
     let mut independent_build = Command::new("akibiyori");
     independent_build
@@ -1097,6 +1295,7 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             "external_consumer": external,
             "external_consumer_outside_checkout": !external_real.starts_with(&checkout_real),
             "external_consumer_outside_extracted_package": !external_real.starts_with(&package_source_real),
+            "external_library_preview": library_previews,
             "build_inventories": build_inventories,
             "all_families_source": all_families_source,
             "all_families_source_inventory": inventory(&all_families_source),

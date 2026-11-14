@@ -13,6 +13,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use sha2::Digest;
 
 use crate::config::Config;
+use crate::input::ProtectedInputPolicy;
 use crate::{BuildOptions, Error, GenerationOptions, build_with_options};
 
 mod output;
@@ -99,6 +100,7 @@ pub enum PreviewEvent {
 
 struct PublishedGeneration {
     root: PathBuf,
+    canonical_root: PathBuf,
     id: String,
     entry_route: String,
 }
@@ -117,23 +119,39 @@ pub fn serve<F>(
 where
     F: FnMut(PreviewEvent),
 {
+    if control.is_cancelled() {
+        return Ok(());
+    }
+    let protected_inputs =
+        ProtectedInputPolicy::new(options.build.output.clone(), options.assets.as_deref())?;
     let mut output = OutputSession::open(
         &options.build.output,
         &options.build,
         options.assets.as_deref(),
         &options.generation,
+        &protected_inputs,
     )?;
     let (event_tx, event_rx) = mpsc::sync_channel(256);
     let dirty_overflow = Arc::new(AtomicBool::new(false));
     let watcher_error = Arc::new(Mutex::new(None::<Arc<notify::Error>>));
+    let callback_cwd = std::env::current_dir()
+        .map_err(|error| Error::Invalid(format!("failed to resolve current directory: {error}")))?;
+    let ignored_output = lexical_absolute(&options.build.output, &callback_cwd);
     let (mut watcher, mut declarations, mut registered_watches) = if options.watch {
         let callback_tx = event_tx.clone();
         let callback_overflow = dirty_overflow.clone();
         let callback_error = watcher_error.clone();
+        let callback_output = ignored_output.clone();
+        let callback_cwd = callback_cwd.clone();
         let mut watcher = RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| match event {
-                Ok(event) if event_kind_is_relevant(&event.kind) => {
-                    if callback_tx.try_send(WatchMessage::Event(event)).is_err() {
+                Ok(event) if event_should_enqueue(&event, &callback_output, &callback_cwd) => {
+                    let message = if event.need_rescan() {
+                        WatchMessage::Rescan
+                    } else {
+                        WatchMessage::Event(event)
+                    };
+                    if callback_tx.try_send(message).is_err() {
                         callback_overflow.store(true, Ordering::Release);
                     }
                 }
@@ -156,6 +174,7 @@ where
             &options.build,
             options.assets.as_deref(),
             &options.generation,
+            &protected_inputs,
         )?;
         let registered = apply_watches(&mut watcher, &graph.watch_dirs, &BTreeMap::new())?;
         (Some(watcher), graph, registered)
@@ -163,6 +182,7 @@ where
         (None, InputGraph::default(), BTreeMap::new())
     };
 
+    let mut initial_follow_up = false;
     if control.is_cancelled() {
         return Ok(());
     }
@@ -180,8 +200,37 @@ where
         Error::Invalid("preview HTTP server did not bind a numeric socket address".into())
     })?;
 
+    let first_attempt = if options.watch {
+        let current = refresh_inputs(
+            &options.build,
+            options.assets.as_deref(),
+            &options.generation,
+            &declarations.latest,
+            &protected_inputs,
+        )?;
+        if control.is_cancelled() {
+            return Ok(());
+        }
+        if let Some(native) = watcher.as_mut() {
+            registered_watches = apply_watches(native, &current.watch_dirs, &registered_watches)?;
+        }
+        if control.is_cancelled() {
+            return Ok(());
+        }
+        declarations = current.clone();
+        current
+    } else {
+        declarations.clone()
+    };
+    if control.is_cancelled() {
+        return Ok(());
+    }
     let first_directory = output.create_generation()?;
-    let first_result = build_generation_in(options, &first_directory);
+    if control.is_cancelled() {
+        output.prune(&BTreeSet::new())?;
+        return Ok(());
+    }
+    let first_result = build_generation_in(options, &first_directory, &protected_inputs);
     if control.is_cancelled() {
         output.prune(&BTreeSet::new())?;
         return Ok(());
@@ -195,17 +244,27 @@ where
         }
     };
     if options.watch {
-        let after_initial = register_inputs(
+        let after_initial = refresh_inputs(
             &options.build,
             options.assets.as_deref(),
             &options.generation,
+            &first_attempt.latest,
+            &protected_inputs,
         )?;
-        if declarations.observation != after_initial.observation {
-            dirty_overflow.store(true, Ordering::Release);
+        if control.is_cancelled() {
+            output.prune(&BTreeSet::new())?;
+            return Ok(());
+        }
+        if first_attempt.observation != after_initial.observation {
+            initial_follow_up = true;
         }
         if let Some(native) = watcher.as_mut() {
             registered_watches =
                 apply_watches(native, &after_initial.watch_dirs, &registered_watches)?;
+        }
+        if control.is_cancelled() {
+            output.prune(&BTreeSet::new())?;
+            return Ok(());
         }
         declarations = after_initial;
     }
@@ -222,7 +281,13 @@ where
         return Ok(());
     }
     output.record_success(&first.id)?;
+    if control.is_cancelled() {
+        return Ok(());
+    }
     output.prune(&BTreeSet::new())?;
+    if control.is_cancelled() {
+        return Ok(());
+    }
 
     let first_arc = Arc::new(first);
     let first_site_root = first_arc.root.clone();
@@ -246,7 +311,13 @@ where
         })
         .map_err(|e| Error::Invalid(format!("failed to start preview HTTP worker: {e}")))?;
     lifetime.set_http_thread(http_thread);
+    if control.is_cancelled() {
+        return lifetime.shutdown();
+    }
     let root_url = public_url(address, &options.build.base_path, &first_route);
+    if control.is_cancelled() {
+        return lifetime.shutdown();
+    }
     on_event(PreviewEvent::Ready {
         url: root_url,
         address,
@@ -256,12 +327,15 @@ where
     let primary = preview_loop(PreviewLoop {
         options,
         control,
+        protected_inputs: &protected_inputs,
         published: &published,
         lifetime: &mut lifetime,
         declarations: &mut declarations,
         generations: &mut generations,
         event_rx,
         dirty_overflow,
+        initial_follow_up,
+        initial_good: first_attempt.latest,
         watcher_error,
         http_error_rx,
         on_event: &mut on_event,
@@ -273,12 +347,15 @@ where
 struct PreviewLoop<'a, F> {
     options: &'a ServeOptions,
     control: &'a PreviewControl,
+    protected_inputs: &'a ProtectedInputPolicy,
     published: &'a Arc<RwLock<Arc<PublishedGeneration>>>,
     lifetime: &'a mut ServiceLifetime,
     declarations: &'a mut InputGraph,
     generations: &'a mut Vec<std::sync::Weak<PublishedGeneration>>,
     event_rx: mpsc::Receiver<WatchMessage>,
     dirty_overflow: Arc<AtomicBool>,
+    initial_follow_up: bool,
+    initial_good: crate::input::InputDeclarations,
     watcher_error: Arc<Mutex<Option<Arc<notify::Error>>>>,
     http_error_rx: mpsc::Receiver<String>,
     on_event: &'a mut F,
@@ -291,18 +368,22 @@ where
     let PreviewLoop {
         options,
         control,
+        protected_inputs,
         published,
         lifetime,
         declarations,
         generations,
         event_rx,
         dirty_overflow,
+        initial_follow_up,
+        initial_good,
         watcher_error,
         http_error_rx,
         on_event,
     } = session;
-    let mut last_good_graph = declarations.clone();
+    let mut last_good = initial_good;
     let mut observed = declarations.observation.clone();
+    let mut follow_up = FollowUpIntent::new(initial_follow_up);
     let mut next_reconcile = Instant::now() + Duration::from_millis(200);
     loop {
         if control.is_cancelled() {
@@ -322,15 +403,24 @@ where
             )));
         }
 
-        let mut changed = dirty_overflow.swap(false, Ordering::AcqRel);
-        if options.watch && Instant::now() >= next_reconcile {
-            let current = register_inputs(
+        let force_reconcile = dirty_overflow.swap(false, Ordering::AcqRel);
+        let mut changed = follow_up.required(false);
+        if options.watch && (force_reconcile || Instant::now() >= next_reconcile) {
+            let current = refresh_inputs(
                 &options.build,
                 options.assets.as_deref(),
                 &options.generation,
+                &last_good,
+                protected_inputs,
             )?;
-            changed = current.observation != observed;
+            if control.is_cancelled() {
+                break;
+            }
+            changed = follow_up.required(current.observation != observed);
             lifetime.update_watches(&current.watch_dirs)?;
+            if control.is_cancelled() {
+                break;
+            }
             *declarations = current;
             next_reconcile = Instant::now() + Duration::from_millis(200);
         }
@@ -345,13 +435,21 @@ where
             match event_rx.recv_timeout(timeout) {
                 Ok(WatchMessage::Error(error)) => {
                     if expected_watch_race(&error) {
-                        let current = register_inputs(
+                        let current = refresh_inputs(
                             &options.build,
                             options.assets.as_deref(),
                             &options.generation,
+                            &last_good,
+                            protected_inputs,
                         )?;
-                        changed = current.observation != observed;
+                        if control.is_cancelled() {
+                            break;
+                        }
+                        changed = follow_up.required(current.observation != observed);
                         lifetime.update_watches(&current.watch_dirs)?;
+                        if control.is_cancelled() {
+                            break;
+                        }
                         *declarations = current;
                     } else {
                         return Err(Error::Invalid(format!(
@@ -364,13 +462,39 @@ where
                     if !event_is_relevant(&event, declarations) {
                         continue;
                     }
-                    let current = register_inputs(
+                    let current = refresh_inputs(
                         &options.build,
                         options.assets.as_deref(),
                         &options.generation,
+                        &last_good,
+                        protected_inputs,
                     )?;
-                    changed = current.observation != observed;
+                    if control.is_cancelled() {
+                        break;
+                    }
+                    changed = follow_up.required(current.observation != observed);
                     lifetime.update_watches(&current.watch_dirs)?;
+                    if control.is_cancelled() {
+                        break;
+                    }
+                    *declarations = current;
+                }
+                Ok(WatchMessage::Rescan) => {
+                    let current = refresh_inputs(
+                        &options.build,
+                        options.assets.as_deref(),
+                        &options.generation,
+                        &last_good,
+                        protected_inputs,
+                    )?;
+                    if control.is_cancelled() {
+                        break;
+                    }
+                    changed = follow_up.required(current.observation != observed);
+                    lifetime.update_watches(&current.watch_dirs)?;
+                    if control.is_cancelled() {
+                        break;
+                    }
                     *declarations = current;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -391,13 +515,21 @@ where
         let debounce_deadline = Instant::now() + Duration::from_millis(200);
         while !control.is_cancelled() && Instant::now() < debounce_deadline {
             if options.watch && Instant::now() >= next_reconcile {
-                let current = register_inputs(
+                let current = refresh_inputs(
                     &options.build,
                     options.assets.as_deref(),
                     &options.generation,
+                    &last_good,
+                    protected_inputs,
                 )?;
-                changed = current.observation != observed;
+                if control.is_cancelled() {
+                    break;
+                }
+                changed = follow_up.required(current.observation != observed);
                 lifetime.update_watches(&current.watch_dirs)?;
+                if control.is_cancelled() {
+                    break;
+                }
                 *declarations = current;
                 next_reconcile = Instant::now() + Duration::from_millis(200);
             }
@@ -408,13 +540,21 @@ where
             match event_rx.recv_timeout(wait) {
                 Ok(WatchMessage::Error(error)) => {
                     if expected_watch_race(&error) {
-                        let current = register_inputs(
+                        let current = refresh_inputs(
                             &options.build,
                             options.assets.as_deref(),
                             &options.generation,
+                            &last_good,
+                            protected_inputs,
                         )?;
-                        changed = current.observation != observed;
+                        if control.is_cancelled() {
+                            break;
+                        }
+                        changed = follow_up.required(current.observation != observed);
                         lifetime.update_watches(&current.watch_dirs)?;
+                        if control.is_cancelled() {
+                            break;
+                        }
                         *declarations = current;
                     } else {
                         return Err(Error::Invalid(format!(
@@ -424,13 +564,39 @@ where
                     }
                 }
                 Ok(WatchMessage::Event(event)) if event_is_relevant(&event, declarations) => {
-                    let current = register_inputs(
+                    let current = refresh_inputs(
                         &options.build,
                         options.assets.as_deref(),
                         &options.generation,
+                        &last_good,
+                        protected_inputs,
                     )?;
-                    changed = current.observation != observed;
+                    if control.is_cancelled() {
+                        break;
+                    }
+                    changed = follow_up.required(current.observation != observed);
                     lifetime.update_watches(&current.watch_dirs)?;
+                    if control.is_cancelled() {
+                        break;
+                    }
+                    *declarations = current;
+                }
+                Ok(WatchMessage::Rescan) => {
+                    let current = refresh_inputs(
+                        &options.build,
+                        options.assets.as_deref(),
+                        &options.generation,
+                        &last_good,
+                        protected_inputs,
+                    )?;
+                    if control.is_cancelled() {
+                        break;
+                    }
+                    changed = follow_up.required(current.observation != observed);
+                    lifetime.update_watches(&current.watch_dirs)?;
+                    if control.is_cancelled() {
+                        break;
+                    }
                     *declarations = current;
                 }
                 Ok(WatchMessage::Event(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -449,20 +615,33 @@ where
             continue;
         }
 
-        let attempt_graph = register_inputs(
+        let attempt_graph = refresh_inputs(
             &options.build,
             options.assets.as_deref(),
             &options.generation,
+            &last_good,
+            protected_inputs,
         )?;
-        let recovery_graph = last_good_graph.union(&attempt_graph);
-        lifetime.update_watches(&recovery_graph.watch_dirs)?;
-        *declarations = recovery_graph;
+        if control.is_cancelled() {
+            break;
+        }
+        changed = follow_up.required(attempt_graph.observation != observed);
+        if !changed {
+            lifetime.update_watches(&attempt_graph.watch_dirs)?;
+            *declarations = attempt_graph;
+            continue;
+        }
+        follow_up.begin_attempt();
+        lifetime.update_watches(&attempt_graph.watch_dirs)?;
+        if control.is_cancelled() {
+            break;
+        }
+        *declarations = attempt_graph.clone();
         let directory = lifetime
             .output
             .as_ref()
             .ok_or_else(|| Error::Invalid("preview output lease is unavailable".into()))?
             .create_generation()?;
-        let result = build_generation_in(options, &directory);
         if control.is_cancelled() {
             lifetime
                 .output
@@ -471,14 +650,64 @@ where
                 .prune(&pinned_generation_ids(generations))?;
             break;
         }
-        let after_build = register_inputs(
+        let result = build_generation_in(options, &directory, protected_inputs);
+        if control.is_cancelled() {
+            lifetime
+                .output
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("preview output lease is unavailable".into()))?
+                .prune(&pinned_generation_ids(generations))?;
+            break;
+        }
+        let after_build = refresh_inputs(
             &options.build,
             options.assets.as_deref(),
             &options.generation,
+            &last_good,
+            protected_inputs,
         )?;
         let changed_during_build = attempt_graph.observation != after_build.observation;
+        if control.is_cancelled() {
+            lifetime
+                .output
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("preview output lease is unavailable".into()))?
+                .prune(&pinned_generation_ids(generations))?;
+            break;
+        }
         match result {
             Ok(next) => {
+                if control.is_cancelled() {
+                    lifetime
+                        .output
+                        .as_ref()
+                        .ok_or_else(|| {
+                            Error::Invalid("preview output lease is unavailable".into())
+                        })?
+                        .prune(&pinned_generation_ids(generations))?;
+                    break;
+                }
+                let stable_scope = attempt_graph.latest.union(&after_build.latest);
+                let stabilized = materialize_input_graph(
+                    &options.build,
+                    protected_inputs,
+                    stable_scope,
+                    after_build.latest.clone(),
+                )?;
+                lifetime.update_watches(&stabilized.watch_dirs)?;
+                if control.is_cancelled() {
+                    lifetime
+                        .output
+                        .as_ref()
+                        .ok_or_else(|| {
+                            Error::Invalid("preview output lease is unavailable".into())
+                        })?
+                        .prune(&pinned_generation_ids(generations))?;
+                    break;
+                }
+                last_good = attempt_graph.latest.clone();
+                observed = stabilized.observation.clone();
+                *declarations = stabilized;
                 lifetime
                     .output
                     .as_mut()
@@ -489,7 +718,13 @@ where
                     .as_ref()
                     .ok_or_else(|| Error::Invalid("preview output lease is unavailable".into()))?
                     .prune(&pinned_generation_ids(generations))?;
+                if control.is_cancelled() {
+                    break;
+                }
                 let next_arc = Arc::new(next);
+                if control.is_cancelled() {
+                    break;
+                }
                 let old = {
                     let mut state = published.write().map_err(|_| {
                         Error::Invalid("preview publication state was poisoned".into())
@@ -497,16 +732,18 @@ where
                     std::mem::replace(&mut *state, next_arc.clone())
                 };
                 generations.push(Arc::downgrade(&old));
-                last_good_graph = attempt_graph.clone();
-                lifetime.update_watches(&attempt_graph.watch_dirs)?;
-                *declarations = attempt_graph.clone();
-                observed = after_build.observation;
+                if control.is_cancelled() {
+                    break;
+                }
                 on_event(PreviewEvent::Rebuilt {
                     site_root: next_arc.root.clone(),
                 });
                 generations.retain(|generation| generation.strong_count() > 0);
             }
             Err(error) => {
+                if control.is_cancelled() {
+                    break;
+                }
                 lifetime
                     .output
                     .as_mut()
@@ -514,14 +751,19 @@ where
                     .record_failure(&directory.id)?;
                 // Advance to the post-failure filesystem state so an unchanged
                 // invalid author input does not trigger repeated builds.
-                let latest = register_inputs(
+                let latest = refresh_inputs(
                     &options.build,
                     options.assets.as_deref(),
                     &options.generation,
+                    &last_good,
+                    protected_inputs,
                 )?;
                 observed = latest.observation.clone();
-                *declarations = last_good_graph.union(&latest);
+                *declarations = latest;
                 lifetime.update_watches(&declarations.watch_dirs)?;
+                if control.is_cancelled() {
+                    break;
+                }
                 on_event(PreviewEvent::BuildFailed {
                     message: error.to_string(),
                 });
@@ -532,12 +774,34 @@ where
                     .prune(&pinned_generation_ids(generations))?;
             }
         }
-        if changed_during_build {
-            dirty_overflow.store(true, Ordering::Release);
-        }
+        follow_up.note_build_change(changed_during_build);
         next_reconcile = Instant::now() + Duration::from_millis(200);
     }
     Ok(())
+}
+
+#[derive(Debug, Default)]
+struct FollowUpIntent {
+    pending: bool,
+}
+
+impl FollowUpIntent {
+    fn new(pending: bool) -> Self {
+        Self { pending }
+    }
+
+    fn required(&self, observation_changed: bool) -> bool {
+        self.pending || observation_changed
+    }
+
+    /// Consume only when the coordinator is entering a real generation attempt.
+    fn begin_attempt(&mut self) {
+        self.pending = false;
+    }
+
+    fn note_build_change(&mut self, changed_during_build: bool) {
+        self.pending |= changed_during_build;
+    }
 }
 
 struct ServiceLifetime {
@@ -639,21 +903,40 @@ fn public_url(address: SocketAddr, base_path: &str, route: &str) -> String {
 #[derive(Debug)]
 enum WatchMessage {
     Event(notify::Event),
+    Rescan,
     Error(Arc<notify::Error>),
 }
 
 fn build_generation_in(
     options: &ServeOptions,
     directory: &GenerationDirectory,
+    protected_inputs: &ProtectedInputPolicy,
 ) -> Result<PublishedGeneration, Error> {
     let mut build = options.build.clone();
     build.output = directory.root.join("build");
-    let report = build_with_options(&build, &options.generation)?;
+    let generation = options
+        .generation
+        .clone()
+        .with_protected_inputs(protected_inputs.clone());
+    let report = build_with_options(&build, &generation)?;
     if let Some(assets) = &options.assets {
         copy_assets(assets, &report.served_dir, &options.build.output)?;
     }
     let entry_route = generated_entry_route(&report.source_dir)?;
+    let served_metadata = fs::symlink_metadata(&report.served_dir)
+        .map_err(|error| Error::read(&report.served_dir, error))?;
+    if !served_metadata.is_dir() || served_metadata.file_type().is_symlink() {
+        return Err(Error::Invalid(format!(
+            "generated preview site root must be a real directory: {}",
+            report.served_dir.display()
+        )));
+    }
+    let canonical_root = report
+        .served_dir
+        .canonicalize()
+        .map_err(|error| Error::read(&report.served_dir, error))?;
     Ok(PublishedGeneration {
+        canonical_root,
         root: report.served_dir,
         id: directory.id.clone(),
         entry_route,
@@ -691,6 +974,16 @@ fn copy_assets(source: &Path, served: &Path, output_root: &Path) -> Result<(), E
         ));
     }
     output::validate_asset_output_boundary(output_root, source)?;
+    for entry in fs::read_dir(served).map_err(|error| Error::read(served, error))? {
+        let entry = entry.map_err(|error| Error::read(served, error))?;
+        let name = entry.file_name();
+        if name != "assets" && name.to_string_lossy().eq_ignore_ascii_case("assets") {
+            return Err(Error::Invalid(format!(
+                "preview asset directory spelling collides with generated output: {}",
+                entry.path().display()
+            )));
+        }
+    }
     let destination = served.join("assets");
     validate_asset_merge(source, &destination)?;
     copy_tree(source, &destination)
@@ -868,12 +1161,22 @@ fn http_loop(
             .read()
             .map_err(|_| "preview publication state poisoned".to_owned())?
             .clone();
-        respond(request, &snapshot.root, &base_path)?;
+        respond(
+            request,
+            &snapshot.root,
+            &snapshot.canonical_root,
+            &base_path,
+        )?;
     }
     Ok(())
 }
 
-fn respond(request: tiny_http::Request, root: &Path, base_path: &str) -> Result<(), String> {
+fn respond(
+    request: tiny_http::Request,
+    root: &Path,
+    expected_root: &Path,
+    base_path: &str,
+) -> Result<(), String> {
     let method = request.method().as_str();
     if method != "GET" && method != "HEAD" {
         return request
@@ -884,6 +1187,27 @@ fn respond(request: tiny_http::Request, root: &Path, base_path: &str) -> Result<
     let (raw, query) = request_target
         .split_once('?')
         .unwrap_or((request_target, ""));
+    if !raw.starts_with('/') || raw.starts_with("//") {
+        return request
+            .respond(tiny_http::Response::from_string("bad request").with_status_code(400))
+            .map_err(|e| e.to_string());
+    }
+    if !matches!(
+        fs::symlink_metadata(root),
+        Ok(ref metadata) if metadata.is_dir() && !metadata.file_type().is_symlink()
+    ) {
+        return request
+            .respond(tiny_http::Response::from_string("not found").with_status_code(404))
+            .map_err(|e| e.to_string());
+    }
+    let canonical_root = match root.canonicalize() {
+        Ok(canonical) if canonical == expected_root => canonical,
+        _ => {
+            return request
+                .respond(tiny_http::Response::from_string("not found").with_status_code(404))
+                .map_err(|e| e.to_string());
+        }
+    };
     if !base_path.is_empty() && raw != base_path && !raw.starts_with(&format!("{base_path}/")) {
         if raw == "/" {
             let location = format!(
@@ -938,6 +1262,11 @@ fn respond(request: tiny_http::Request, root: &Path, base_path: &str) -> Result<
             .respond(tiny_http::Response::from_string("bad request").with_status_code(400))
             .map_err(|e| e.to_string());
     }
+    if decoded.starts_with("//") || (!site_raw.starts_with('/') && decoded.starts_with('/')) {
+        return request
+            .respond(tiny_http::Response::from_string("bad request").with_status_code(400))
+            .map_err(|e| e.to_string());
+    }
     let relative = decoded.trim_start_matches('/');
     let path = Path::new(relative);
     if path
@@ -949,7 +1278,15 @@ fn respond(request: tiny_http::Request, root: &Path, base_path: &str) -> Result<
             .map_err(|e| e.to_string());
     }
     let mut target = root.join(path);
-    if target.is_dir() && !decoded.ends_with('/') {
+    let canonical_target = match target.canonicalize() {
+        Ok(path) if path.starts_with(&canonical_root) => path,
+        _ => {
+            return request
+                .respond(tiny_http::Response::from_string("not found").with_status_code(404))
+                .map_err(|e| e.to_string());
+        }
+    };
+    if canonical_target.is_dir() && !decoded.ends_with('/') {
         let mut location = raw.to_owned();
         location.push('/');
         if !query.is_empty() {
@@ -962,10 +1299,9 @@ fn respond(request: tiny_http::Request, root: &Path, base_path: &str) -> Result<
         );
         return request.respond(response).map_err(|e| e.to_string());
     }
-    if decoded.ends_with('/') || target.is_dir() {
+    if decoded.ends_with('/') || canonical_target.is_dir() {
         target.push("index.html");
     }
-    let canonical_root = root.canonicalize().map_err(|e| e.to_string())?;
     let canonical = match target.canonicalize() {
         Ok(path) => path,
         Err(_) => {
@@ -1010,6 +1346,10 @@ fn respond(request: tiny_http::Request, root: &Path, base_path: &str) -> Result<
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct InputGraph {
+    /// Fresh current logical requests from the authored project.
+    latest: crate::input::InputDeclarations,
+    /// Logical scope actually measured (last-good union latest).
+    scope: crate::input::InputDeclarations,
     watch_dirs: BTreeMap<PathBuf, DirectoryIdentity>,
     files: BTreeSet<PathBuf>,
     no_follow: BTreeSet<PathBuf>,
@@ -1051,96 +1391,155 @@ struct DirectoryIdentity {
     canonical: PathBuf,
 }
 
-impl InputGraph {
-    fn union(&self, other: &Self) -> Self {
-        let mut observation = self.observation.clone();
-        observation.nodes.extend(other.observation.nodes.clone());
-        observation
-            .discovery_errors
-            .extend(other.observation.discovery_errors.clone());
-        let mut discovery_errors = self.discovery_errors.clone();
-        discovery_errors.extend(other.discovery_errors.clone());
-        let mut asset_roots = self.asset_roots.clone();
-        for root in &other.asset_roots {
-            if !asset_roots.contains(root) {
-                asset_roots.push(root.clone());
-            }
-        }
-        Self {
-            watch_dirs: self
-                .watch_dirs
-                .iter()
-                .chain(other.watch_dirs.iter())
-                .map(|(path, id)| (path.clone(), id.clone()))
-                .collect(),
-            files: self.files.union(&other.files).cloned().collect(),
-            no_follow: self.no_follow.union(&other.no_follow).cloned().collect(),
-            asset_roots,
-            observation,
-            discovery_errors,
-        }
-    }
-}
-
 fn register_inputs(
     build: &BuildOptions,
     assets: Option<&Path>,
     generation: &GenerationOptions,
+    protected_inputs: &ProtectedInputPolicy,
 ) -> Result<InputGraph, Error> {
+    let declarations = discover_input_declarations(build, assets, generation, protected_inputs)?;
+    materialize_input_graph(build, protected_inputs, declarations.clone(), declarations)
+}
+
+fn refresh_inputs(
+    build: &BuildOptions,
+    assets: Option<&Path>,
+    generation: &GenerationOptions,
+    last_good: &crate::input::InputDeclarations,
+    protected_inputs: &ProtectedInputPolicy,
+) -> Result<InputGraph, Error> {
+    let latest = discover_input_declarations(build, assets, generation, protected_inputs)?;
+    let scope = last_good.union(&latest);
+    materialize_input_graph(build, protected_inputs, scope, latest)
+}
+
+fn discover_input_declarations(
+    build: &BuildOptions,
+    assets: Option<&Path>,
+    generation: &GenerationOptions,
+    protected_inputs: &ProtectedInputPolicy,
+) -> Result<crate::input::InputDeclarations, Error> {
     let config_path = absolute(&build.config)?;
-    let mut paths = vec![config_path.clone()];
-    let mut confined_paths = Vec::new();
-    if let Ok((config, lexical_root)) = Config::load(&build.config) {
-        for input in config
-            .contracts
-            .iter()
-            .map(|item| &item.path)
-            .chain(config.pages.iter().map(|item| &item.source))
-        {
-            paths.push(lexical_root.join(input));
-        }
-        if let Some(icon) = &config.brand_icon {
-            confined_paths.push((lexical_root.clone(), icon.clone()));
-        }
-        if let Some(pack) = &config.icon_pack {
-            for (name, _) in crate::icons::PNG_FILES {
-                confined_paths.push((lexical_root.clone(), pack.directory.join(name)));
+    let mut declarations = crate::input::InputDeclarations::default();
+    declarations.allowed.insert(config_path.clone());
+    match Config::load_with_policy(&build.config, Some(protected_inputs)) {
+        Ok((config, lexical_root)) => {
+            for input in config
+                .contracts
+                .iter()
+                .map(|item| &item.path)
+                .chain(config.pages.iter().map(|item| &item.source))
+            {
+                declarations.allowed.insert(lexical_root.join(input));
             }
-            confined_paths.push((lexical_root.clone(), pack.directory.join("favicon.ico")));
-        }
-        for path in config.theme.preview_inputs(&lexical_root) {
-            if let Ok(relative) = path.strip_prefix(&lexical_root) {
-                confined_paths.push((lexical_root.clone(), relative.to_path_buf()));
+            if let Some(icon) = &config.brand_icon {
+                declarations.confined.insert(crate::input::ConfinedInput {
+                    root: lexical_root.clone(),
+                    relative: icon.clone(),
+                });
             }
+            if let Some(pack) = &config.icon_pack {
+                for (name, _) in crate::icons::PNG_FILES {
+                    declarations.confined.insert(crate::input::ConfinedInput {
+                        root: lexical_root.clone(),
+                        relative: pack.directory.join(name),
+                    });
+                }
+                declarations.confined.insert(crate::input::ConfinedInput {
+                    root: lexical_root.clone(),
+                    relative: pack.directory.join("favicon.ico"),
+                });
+            }
+            match config
+                .theme
+                .preview_inputs_with_policy(&lexical_root, Some(protected_inputs))
+            {
+                Ok(inputs) => declarations.confined.extend(inputs),
+                Err(error) => {
+                    declarations
+                        .errors
+                        .insert(config_path.clone(), error.to_string());
+                }
+            }
+        }
+        Err(error) => {
+            declarations
+                .errors
+                .insert(config_path.clone(), error.to_string());
         }
     }
     if let Some(showcase) = generation.preview_showcase() {
-        paths.extend(crate::showcase::preview_inputs(showcase));
-    }
-
-    let mut graph = InputGraph::default();
-    for path in paths {
-        add_declared_path(&mut graph, &absolute(&path)?)?;
-    }
-    for (root, relative) in confined_paths {
-        add_confined_declared_path(&mut graph, &root, &relative)?;
+        match crate::showcase::preview_inputs_with_policy(showcase, Some(protected_inputs)) {
+            Ok(inputs) => {
+                declarations.allowed.extend(inputs.allowed);
+                declarations.confined.extend(inputs.confined);
+            }
+            Err(error) => {
+                declarations
+                    .errors
+                    .insert(showcase.manifest.clone(), error.to_string());
+                declarations.allowed.insert(showcase.manifest.clone());
+            }
+        }
     }
     if let Some(assets) = assets {
-        let root = absolute(assets)?;
+        declarations.asset_roots.insert(absolute(assets)?);
+    }
+    Ok(declarations)
+}
+
+fn materialize_input_graph(
+    build: &BuildOptions,
+    protected_inputs: &ProtectedInputPolicy,
+    scope: crate::input::InputDeclarations,
+    latest: crate::input::InputDeclarations,
+) -> Result<InputGraph, Error> {
+    let mut graph = InputGraph {
+        scope: scope.clone(),
+        latest,
+        ..InputGraph::default()
+    };
+    graph.discovery_errors.extend(scope.errors.clone());
+    for path in &scope.allowed {
+        let path = absolute(path)?;
+        if let Err(error) = protected_inputs.check_allowed(&path, "preview input") {
+            graph
+                .discovery_errors
+                .insert(path.clone(), error.to_string());
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+                graph.files.insert(path.clone());
+                graph.no_follow.insert(path.clone());
+                add_trusted_parent_watch(&mut graph, &path);
+            }
+            continue;
+        }
+        add_declared_path(&mut graph, &path)?;
+    }
+    for input in &scope.confined {
+        if let Err(error) =
+            protected_inputs.check_confined(&input.root, &input.relative, "confined preview input")
+        {
+            let path = input.root.join(&input.relative);
+            graph.discovery_errors.insert(path, error.to_string());
+            continue;
+        }
+        add_confined_declared_path(&mut graph, &input.root, &input.relative)?;
+    }
+    for root in &scope.asset_roots {
         graph.asset_roots.push(root.clone());
-        match fs::symlink_metadata(&root) {
+        match fs::symlink_metadata(root) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                match output::validate_asset_output_boundary(&build.output, &root) {
-                    Ok(()) => collect_asset_tree(&mut graph, &root),
+                match output::validate_asset_output_boundary(&build.output, root) {
+                    Ok(()) => collect_asset_tree(&mut graph, root),
                     Err(error) => {
                         graph
                             .discovery_errors
                             .insert(root.clone(), error.to_string());
-                        add_watch_parent(&mut graph, &root);
+                        add_trusted_parent_watch(&mut graph, root);
                     }
                 }
             }
-            _ => collect_asset_tree(&mut graph, &root),
+            _ => collect_asset_tree(&mut graph, root),
         }
     }
     graph.observation = observe_graph_with_no_follow(&graph.files, &graph.no_follow);
@@ -1221,6 +1620,14 @@ fn add_confined_declared_path(
     Ok(())
 }
 
+/// Arm the nearest trusted lexical ancestor without ever following `path`.
+fn add_trusted_parent_watch(graph: &mut InputGraph, path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    add_watch_parent(graph, parent);
+}
+
 fn add_watch_parent(graph: &mut InputGraph, path: &Path) {
     let mut candidate = path.to_path_buf();
     loop {
@@ -1272,7 +1679,7 @@ fn collect_asset_tree(graph: &mut InputGraph, root: &Path) {
             graph
                 .discovery_errors
                 .insert(root.to_path_buf(), error.kind().to_string());
-            add_watch_parent(graph, root);
+            add_trusted_parent_watch(graph, root);
             return;
         }
     };
@@ -1281,14 +1688,14 @@ fn collect_asset_tree(graph: &mut InputGraph, root: &Path) {
         graph
             .discovery_errors
             .insert(root.to_path_buf(), "asset root is a symlink".into());
-        add_watch_parent(graph, root);
+        add_trusted_parent_watch(graph, root);
         return;
     }
     if !metadata.is_dir() {
         graph
             .discovery_errors
             .insert(root.to_path_buf(), "asset root is not a directory".into());
-        add_watch_parent(graph, root);
+        add_trusted_parent_watch(graph, root);
         return;
     }
     add_watch_directory(graph, root);
@@ -1302,6 +1709,7 @@ fn collect_asset_directory(graph: &mut InputGraph, directory: &Path) {
             graph
                 .discovery_errors
                 .insert(directory.to_path_buf(), error.kind().to_string());
+            add_trusted_parent_watch(graph, directory);
             return;
         }
     };
@@ -1592,6 +2000,44 @@ fn event_kind_is_relevant(kind: &notify::EventKind) -> bool {
     )
 }
 
+fn event_should_enqueue(event: &notify::Event, output: &Path, cwd: &Path) -> bool {
+    if event.need_rescan() {
+        return true;
+    }
+    if !event_kind_is_relevant(&event.kind) {
+        return false;
+    }
+    event.paths.is_empty()
+        || event.paths.iter().any(|path| {
+            let path = lexical_absolute(path, cwd);
+            !path.starts_with(output)
+                && !path
+                    .components()
+                    .any(|component| component.as_os_str() == ".git")
+        })
+}
+
+fn lexical_absolute(path: &Path, cwd: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(name) => normalized.push(name),
+        }
+    }
+    normalized
+}
+
 fn absolute(path: &Path) -> Result<PathBuf, Error> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
@@ -1605,11 +2051,15 @@ fn absolute(path: &Path) -> Result<PathBuf, Error> {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_confined_declared_path, copy_assets, event_kind_is_relevant, observe_graph,
-        observe_graph_with_no_follow, output,
+        FollowUpIntent, ProtectedInputPolicy, add_confined_declared_path, copy_assets, copy_tree,
+        discover_input_declarations, event_kind_is_relevant, observe_graph,
+        observe_graph_with_no_follow, output, public_url,
     };
+    use crate::BuildOptions;
     use std::collections::BTreeSet;
     use std::fs;
+    use std::net::{IpAddr, SocketAddr};
+    use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
     #[test]
@@ -1626,6 +2076,57 @@ mod tests {
         assert!(event_kind_is_relevant(&notify::EventKind::Create(
             notify::event::CreateKind::File
         )));
+    }
+
+    #[test]
+    fn public_url_formats_ipv4_ipv6_prefix_and_generated_entry() {
+        let ipv4 = public_url(
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4321),
+            "/docs",
+            "/guide/start/",
+        );
+        assert_eq!(ipv4, "http://127.0.0.1:4321/docs/guide/start/");
+
+        let ipv6 = public_url(
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 4321),
+            "/docs",
+            "/guide/start/",
+        );
+        assert_eq!(ipv6, "http://[::1]:4321/docs/guide/start/");
+    }
+
+    #[test]
+    fn pending_follow_up_survives_equal_measurements_until_an_attempt_begins() {
+        let temp = TempDir::new().expect("follow-up observation fixture");
+        let page = temp.path().join("page.md");
+        fs::write(&page, b"initial source").expect("write initial input");
+        let files = BTreeSet::from([page.clone()]);
+        let initial = observe_graph(&files);
+
+        let mut intent = FollowUpIntent::new(false);
+        fs::write(&page, b"changed source").expect("write build-time source change");
+        let changed = observe_graph(&files);
+        intent.note_build_change(initial != changed);
+        assert!(intent.required(false));
+
+        let current = observe_graph(&files);
+        assert_eq!(changed, current, "deadline scan sees the new baseline");
+        assert!(
+            intent.required(changed != current),
+            "equal debounce scans preserve intent"
+        );
+        intent.begin_attempt();
+        assert!(
+            !intent.required(changed != current),
+            "a real attempt consumes the intent"
+        );
+        fs::write(&page, b"second build-time edit").expect("write later source change");
+        let during_attempt = observe_graph(&files);
+        intent.note_build_change(current != during_attempt);
+        assert!(
+            intent.required(current != during_attempt),
+            "a later build-time edit queues another attempt"
+        );
     }
 
     #[test]
@@ -1680,6 +2181,28 @@ mod tests {
         assert!(error.to_string().contains("collides"));
         assert_eq!(
             fs::read(served.join("assets/logo.svg")).expect("read generated file"),
+            b"generated"
+        );
+    }
+
+    #[test]
+    fn copy_assets_rejects_generated_assets_root_spelling_before_copy() {
+        let temp = TempDir::new().expect("asset root spelling fixture");
+        let source = temp.path().join("author-assets");
+        let served = temp.path().join("served");
+        let output = temp.path().join("preview-output");
+        fs::create_dir_all(&source).expect("create source tree");
+        fs::create_dir_all(served.join("Assets")).expect("create differently spelled output root");
+        fs::create_dir_all(&output).expect("create output root");
+        fs::write(source.join("new.csv"), b"staged").expect("write source file");
+        fs::write(served.join("Assets/kept.css"), b"generated").expect("write sentinel");
+
+        let error = copy_assets(&source, &served, &output)
+            .expect_err("root spelling collision is rejected");
+        assert!(error.to_string().contains("spelling collides"));
+        assert!(!served.join("Assets/new.csv").exists());
+        assert_eq!(
+            fs::read(served.join("Assets/kept.css")).expect("read generated sentinel"),
             b"generated"
         );
     }
@@ -1822,19 +2345,84 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn materialized_last_good_descendants_stop_at_a_new_forbidden_ancestor_link() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("retained declaration fixture");
+        let project = temp.path().join("project");
+        let outside = temp.path().join("outside-theme");
+        fs::create_dir_all(project.join("themes")).expect("create project theme parent");
+        fs::create_dir(&outside).expect("create outside target");
+        fs::write(outside.join("manifest.json"), b"outside manifest")
+            .expect("write outside theme manifest");
+        fs::write(outside.join("site.css"), b"outside stylesheet")
+            .expect("write outside stylesheet");
+        let forbidden_ancestor = project.join("themes/live");
+        symlink(&outside, &forbidden_ancestor).expect("retarget retained theme ancestor");
+
+        let declarations = crate::input::InputDeclarations {
+            confined: BTreeSet::from([
+                crate::input::ConfinedInput {
+                    root: project.clone(),
+                    relative: PathBuf::from("themes/live/manifest.json"),
+                },
+                crate::input::ConfinedInput {
+                    root: project.clone(),
+                    relative: PathBuf::from("themes/live/site.css"),
+                },
+            ]),
+            ..crate::input::InputDeclarations::default()
+        };
+        let build = crate::BuildOptions::new(
+            project.join("config.json"),
+            temp.path().join("preview-output"),
+        );
+        let policy = crate::input::ProtectedInputPolicy::new(build.output.clone(), None)
+            .expect("build protected policy");
+        let graph =
+            super::materialize_input_graph(&build, &policy, declarations.clone(), declarations)
+                .expect("materialize retained typed inputs");
+        assert!(graph.files.contains(&forbidden_ancestor));
+        assert!(graph.no_follow.contains(&forbidden_ancestor));
+        assert!(!graph.files.contains(&outside.join("manifest.json")));
+        assert!(!graph.files.contains(&outside.join("site.css")));
+        assert!(
+            !graph
+                .watch_dirs
+                .contains_key(&outside.canonicalize().unwrap())
+        );
+        assert!(
+            graph
+                .watch_dirs
+                .contains_key(&project.join("themes").canonicalize().unwrap())
+        );
+    }
+
     #[test]
     fn built_in_theme_preview_inputs_are_compiled_and_have_no_filesystem_paths() {
         let root = TempDir::new().expect("theme preview input fixture");
         let selection: crate::theme::ThemeSelection =
             serde_json::from_str(r#"{"source":{"builtin":"neutral-example"}}"#)
                 .expect("parse built-in theme selection");
-        assert!(selection.preview_inputs(root.path()).is_empty());
+        assert!(
+            selection
+                .preview_inputs_with_policy(root.path(), None)
+                .expect("built-in input discovery")
+                .is_empty()
+        );
 
         let catalog: crate::theme::ThemeSelection = serde_json::from_str(
-            r#"{"catalog":[{"builtin":"fumadocs"},{"builtin":"neutral-example"}]}"#,
+            r#"{"catalog":[{"builtin":"fumadocs"},{"builtin":"neutral-example"}],"deploy":{"dark":"fumadocs","light":"neutral-example"}}"#,
         )
         .expect("parse built-in theme catalog");
-        assert!(catalog.preview_inputs(root.path()).is_empty());
+        assert!(
+            catalog
+                .preview_inputs_with_policy(root.path(), None)
+                .expect("built-in catalog discovery")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1853,9 +2441,144 @@ mod tests {
         }))
         .expect("parse theme selection");
         assert_eq!(
-            selection.preview_inputs(root.path()),
-            vec![manifest_path],
+            selection
+                .preview_inputs_with_policy(root.path(), None)
+                .expect("typed manifest discovery"),
+            vec![crate::input::ConfinedInput {
+                root: root.path().to_path_buf(),
+                relative: PathBuf::from("themes/theme.json"),
+            }],
             "invalid typed manifest retains only itself for repair"
+        );
+    }
+
+    #[test]
+    fn selected_showcase_central_theme_keeps_confined_asset_roles() {
+        let temp = TempDir::new().expect("central showcase fixture");
+        let project = temp.path().join("project");
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+            &project,
+        )
+        .expect("copy real selected showcase site");
+        let theme_dir = project.join("themes/central");
+        fs::create_dir_all(&theme_dir).expect("create central theme input tree");
+        fs::write(theme_dir.join("overrides.css"), "/* central theme */\n")
+            .expect("write central theme stylesheet");
+        fs::write(theme_dir.join("mark.txt"), "central theme asset")
+            .expect("write central theme asset");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("theme/profiles/pacific/fonts/red-hat-display.ttf"),
+            theme_dir.join("heading.ttf"),
+        )
+        .expect("copy real bundled font into central theme");
+        let theme_manifest = theme_dir.join("theme.json");
+        fs::write(
+            &theme_manifest,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1,
+                "id": "central-theme",
+                "extends": "fumadocs",
+                "stylesheet": "overrides.css",
+                "assets": [{"source": "mark.txt", "target": "images/mark.txt"}],
+                "font_faces": [{
+                    "id": "central-heading",
+                    "source": "heading.ttf",
+                    "weight": [400, 400],
+                    "style": "normal"
+                }],
+                "defaults": {"fonts": {
+                    "heading": {"face": "central-heading", "families": ["Arial"], "generic": "serif"}
+                }},
+                "variants": [
+                    {"id": "central-night", "label": "Central Night", "scheme": "dark", "colors": {}},
+                    {"id": "central-day", "label": "Central Day", "scheme": "light", "colors": {}}
+                ]
+            }))
+            .expect("encode central theme manifest"),
+        )
+        .expect("write central theme manifest");
+
+        let showcase_manifest = project.join("showcase.json");
+        fs::write(
+            &showcase_manifest,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "version": 1,
+                "docs": {"site": "observatory", "route": "/", "label": "Docs"},
+                "categories": [{"id": "sites", "label": "Sites", "site": "observatory", "route": "/"}],
+                "sites": [{
+                    "id": "observatory",
+                    "label": "Observatory",
+                    "config": "config.json",
+                    "mount": "/observatory",
+                    "entry_route": "/",
+                    "category": "sites"
+                }],
+                "theme": {
+                    "catalog": [{"file": "themes/central/theme.json"}],
+                    "deploy": {"dark": "central-night", "light": "central-day"}
+                },
+                "theme_scope": "showcase-live"
+            }))
+            .expect("encode central showcase manifest"),
+        )
+        .expect("write central showcase manifest");
+
+        let build = BuildOptions::new(
+            project.join("config.json"),
+            temp.path().join("preview-output"),
+        );
+        let generation =
+            crate::GenerationOptions::default().with_showcase(crate::showcase::ShowcaseOptions {
+                manifest: showcase_manifest.clone(),
+                site: "observatory".to_owned(),
+            });
+        let policy = ProtectedInputPolicy::new(build.output.clone(), None)
+            .expect("create protected-input policy");
+        let canonical_project = project.canonicalize().expect("canonical showcase root");
+        let declarations = discover_input_declarations(&build, None, &generation, &policy)
+            .expect("discover valid central showcase theme inputs");
+        let expected = [
+            "themes/central/theme.json",
+            "themes/central/overrides.css",
+            "themes/central/mark.txt",
+            "themes/central/heading.ttf",
+        ];
+        for relative in expected {
+            assert!(
+                declarations
+                    .confined
+                    .contains(&crate::input::ConfinedInput {
+                        root: canonical_project.clone(),
+                        relative: PathBuf::from(relative),
+                    }),
+                "central theme discovery retains the confined role for {relative}: {:?}",
+                declarations.confined
+            );
+        }
+        assert!(declarations.allowed.contains(&showcase_manifest));
+
+        fs::write(
+            &theme_manifest,
+            br#"{"version":1,"id":"central-theme","extends":"fumadocs","stylesheet":"../outside.css"}"#,
+        )
+        .expect("replace central manifest with invalid escaped child");
+        let repaired_discovery = discover_input_declarations(&build, None, &generation, &policy)
+            .expect("invalid central child path is recoverable discovery state");
+        assert!(
+            repaired_discovery
+                .confined
+                .contains(&crate::input::ConfinedInput {
+                    root: canonical_project,
+                    relative: PathBuf::from("themes/central/theme.json"),
+                })
+        );
+        assert!(
+            !repaired_discovery
+                .confined
+                .iter()
+                .any(|input| { input.relative == PathBuf::from("themes/outside.css") })
         );
     }
 

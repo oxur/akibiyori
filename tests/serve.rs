@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -195,19 +195,62 @@ fn open_stalled_response(address: SocketAddr, path: &str) -> TcpStream {
     stream
 }
 
-fn wait_event(
-    receiver: &mpsc::Receiver<PreviewEvent>,
-    predicate: impl Fn(&PreviewEvent) -> bool,
-) -> PreviewEvent {
+fn wait_event(receiver: &PreviewEvents, predicate: impl Fn(&PreviewEvent) -> bool) -> PreviewEvent {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let event = receiver
-            .recv_timeout(remaining)
-            .expect("preview event before deadline");
+        let event = receiver.recv_timeout(remaining).unwrap_or_else(|error| {
+            panic!(
+                "preview event before deadline ({error}); service result: {}",
+                receiver.completion_description()
+            )
+        });
         if predicate(&event) {
             return event;
         }
+    }
+}
+
+struct PreviewEvents {
+    receiver: mpsc::Receiver<PreviewEvent>,
+    completion: Arc<Mutex<Option<Option<String>>>>,
+}
+
+impl PreviewEvents {
+    fn recv_timeout(&self, timeout: Duration) -> Result<PreviewEvent, mpsc::RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.completion.lock().is_ok_and(|status| status.is_some()) {
+                return Err(mpsc::RecvTimeoutError::Disconnected);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(mpsc::RecvTimeoutError::Timeout);
+            }
+            match self
+                .receiver
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+            {
+                Ok(event) => return Ok(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn completion_description(&self) -> String {
+        match self.completion.lock() {
+            Ok(status) => match status.as_ref() {
+                Some(Some(error)) => format!("failed: {error}"),
+                Some(None) => "completed successfully".into(),
+                None => "still running".into(),
+            },
+            Err(_) => "completion status poisoned".into(),
+        }
+    }
+
+    fn try_recv(&self) -> Result<PreviewEvent, mpsc::TryRecvError> {
+        self.receiver.try_recv()
     }
 }
 
@@ -217,29 +260,38 @@ struct RunningPreview {
 }
 
 impl RunningPreview {
-    fn start(options: ServeOptions) -> (Self, mpsc::Receiver<PreviewEvent>) {
+    fn start(options: ServeOptions) -> (Self, PreviewEvents) {
         Self::start_with(options, |_| {})
     }
 
-    fn start_with<F>(options: ServeOptions, mut on_event: F) -> (Self, mpsc::Receiver<PreviewEvent>)
+    fn start_with<F>(options: ServeOptions, mut on_event: F) -> (Self, PreviewEvents)
     where
         F: FnMut(PreviewEvent) + Send + 'static,
     {
         let control = PreviewControl::default();
         let worker_control = control.clone();
         let (event_tx, event_rx) = mpsc::channel();
+        let completion = Arc::new(Mutex::new(None));
+        let worker_completion = completion.clone();
         let worker = thread::spawn(move || {
-            serve(&options, &worker_control, |event| {
+            let result = serve(&options, &worker_control, |event| {
                 on_event(event.clone());
                 let _ = event_tx.send(event);
-            })
+            });
+            if let Ok(mut status) = worker_completion.lock() {
+                *status = Some(result.as_ref().err().map(ToString::to_string));
+            }
+            result
         });
         (
             Self {
                 control,
                 worker: Some(worker),
             },
-            event_rx,
+            PreviewEvents {
+                receiver: event_rx,
+                completion,
+            },
         )
     }
 
@@ -348,6 +400,7 @@ fn real_server_serves_prefixed_site_and_recovers_after_invalid_edit() {
     );
     let config = project.join("config.json");
     let page = project.join("content/index.md");
+    let original = fs::read(&page).expect("read authored page");
     let mut build = BuildOptions::new(config, temp.path().join("preview"));
     build.base_path = "/docs".into();
     let options =
@@ -422,6 +475,10 @@ fn real_server_serves_prefixed_site_and_recovers_after_invalid_edit() {
         let (headers, _) = request(address, path, "GET");
         assert!(headers.starts_with("HTTP/1.1 400"), "{path}: {headers}");
     }
+    for path in ["//reference", "/docs//reference", "/docs/%2freference"] {
+        let (headers, _) = request(address, path, "GET");
+        assert!(headers.starts_with("HTTP/1.1 400"), "{path}: {headers}");
+    }
     for path in [
         "/docs/config.json",
         "/docs/content/index.md",
@@ -451,18 +508,71 @@ fn real_server_serves_prefixed_site_and_recovers_after_invalid_edit() {
     );
     #[cfg(unix)]
     {
+        use std::os::unix::fs::symlink;
+
         let outside = temp.path().join("outside-secret.txt");
         fs::write(&outside, "secret").expect("write outside sentinel");
-        std::os::unix::fs::symlink(&outside, site_root.join("leak"))
-            .expect("create escape symlink");
+        symlink(&outside, site_root.join("leak")).expect("create escape symlink");
         let (escape_headers, _) = request(address, "/docs/leak", "GET");
         assert!(
             escape_headers.starts_with("HTTP/1.1 404"),
             "{escape_headers}"
         );
+
+        let outside_site = temp.path().join("outside-site");
+        fs::create_dir(&outside_site).expect("create outside site root");
+        fs::write(outside_site.join("index.html"), b"outside site sentinel")
+            .expect("write outside root sentinel");
+        let held_site = site_root.with_extension("held");
+        fs::rename(&site_root, &held_site).expect("hold actual generation root");
+        symlink(&outside_site, &site_root).expect("replace site root with symlink");
+        let (root_link_headers, root_link_body) = request(address, "/docs/", "GET");
+        assert!(
+            root_link_headers.starts_with("HTTP/1.1 404"),
+            "{root_link_headers}"
+        );
+        assert_ne!(root_link_body, b"outside site sentinel");
+        fs::remove_file(&site_root).expect("remove root symlink");
+        fs::rename(&held_site, &site_root).expect("restore actual generation root");
+        let (restored_headers, _) = request(address, "/docs/", "GET");
+        assert!(
+            restored_headers.starts_with("HTTP/1.1 200"),
+            "{restored_headers}"
+        );
+
+        let served_parent = site_root.parent().expect("served root parent");
+        let held_parent = served_parent.with_extension("held");
+        let outside_parent = temp.path().join("outside-parent");
+        fs::create_dir_all(outside_parent.join(site_root.file_name().expect("served root leaf")))
+            .expect("create outside served root path");
+        fs::write(
+            outside_parent
+                .join(site_root.file_name().expect("served root leaf"))
+                .join("index.html"),
+            b"outside parent sentinel",
+        )
+        .expect("write outside parent sentinel");
+        fs::rename(served_parent, &held_parent).expect("hold actual served parent");
+        symlink(&outside_parent, served_parent).expect("replace served parent with symlink");
+        let (parent_headers, parent_body) = request(address, "/docs/", "GET");
+        assert!(
+            parent_headers.starts_with("HTTP/1.1 404"),
+            "{parent_headers}"
+        );
+        assert_ne!(parent_body, b"outside parent sentinel");
+        fs::remove_file(served_parent).expect("remove served parent symlink");
+        fs::rename(&held_parent, served_parent).expect("restore served parent");
+        let (parent_restored_headers, _) = request(address, "/docs/", "GET");
+        assert!(
+            parent_restored_headers.starts_with("HTTP/1.1 200"),
+            "{parent_restored_headers}"
+        );
+        assert_eq!(
+            fs::read(outside).expect("outside sentinel unchanged"),
+            b"secret"
+        );
     }
 
-    let original = fs::read(&page).expect("read authored page");
     fs::remove_file(&page).expect("remove authored page to produce a real build failure");
     let initial_failure = wait_event(&event_rx, |event| {
         matches!(event, PreviewEvent::BuildFailed { .. })
@@ -867,6 +977,176 @@ fn real_theme_contract_atomic_config_and_asset_inputs_rebuild_over_http() {
 
 #[cfg(unix)]
 #[test]
+fn cli_rejects_fifo_config_and_showcase_inputs_without_blocking() {
+    use std::process::{Command, Stdio};
+
+    fn create_fifo(path: &Path) {
+        let status = Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run the host mkfifo utility");
+        assert!(status.success(), "mkfifo creates an actual FIFO");
+    }
+
+    fn finish_promptly(mut child: std::process::Child, label: &str) -> std::process::Output {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if child.try_wait().expect("poll real CLI child").is_some() {
+                return child.wait_with_output().expect("collect CLI output");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label} CLI remained blocked on a FIFO input");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let temp = TempDir::new().expect("FIFO CLI fixture");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let fifo_config = project.join("fifo-config.json");
+    create_fifo(&fifo_config);
+    let output = Command::new(env!("CARGO_BIN_EXE_akibiyori"))
+        .args(["build", "--config"])
+        .arg(&fifo_config)
+        .args(["--output"])
+        .arg(temp.path().join("fifo-config-output"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start actual CLI with FIFO config");
+    let output = finish_promptly(output, "config");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("regular file"),
+        "config FIFO is rejected before open: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let fifo_showcase = temp.path().join("fifo-showcase.json");
+    create_fifo(&fifo_showcase);
+    let output = Command::new(env!("CARGO_BIN_EXE_akibiyori"))
+        .args(["build", "--config"])
+        .arg(project.join("config.json"))
+        .args(["--output"])
+        .arg(temp.path().join("fifo-showcase-output"))
+        .args(["--showcase-manifest"])
+        .arg(&fifo_showcase)
+        .args(["--showcase-site", "demo"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start actual CLI with FIFO showcase manifest");
+    let output = finish_promptly(output, "showcase manifest");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("regular file"),
+        "showcase FIFO is rejected before open: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_config_cannot_select_a_generated_preview_markdown_source() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().expect("preview output-input fixture");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let config_path = project.join("config.json");
+    let managed_parent = temp.path().join("preview-managed-parent");
+    let redirected_parent = temp.path().join("redirected-preview-parent");
+    let output_alias = temp.path().join("preview-output-parent-alias");
+    fs::create_dir(&managed_parent).expect("create original output parent");
+    fs::create_dir(&redirected_parent).expect("create alternate output parent");
+    symlink(&managed_parent, &output_alias).expect("create initial output-parent symlink");
+    let output_path = output_alias.join("preview");
+    let options = ServeOptions::new(BuildOptions::new(&config_path, &output_path))
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, events) = RunningPreview::start(options);
+    let ready = match events.recv_timeout(Duration::from_secs(60)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "preview did not reach Ready ({error}); service result: {:?}",
+            service.stop()
+        ),
+    };
+    let (address, site_root) = match ready {
+        PreviewEvent::Ready {
+            address, site_root, ..
+        } => (address, site_root),
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    let generated_markdown = site_root
+        .parent()
+        .expect("build output parent")
+        .join("source/pages/2f.md");
+    assert!(
+        generated_markdown.is_file(),
+        "real generated Markdown exists"
+    );
+    let generated_bytes = fs::read(&generated_markdown).expect("read generated input sentinel");
+    let alias = project.join("content/preview-output.md");
+    symlink(&generated_markdown, &alias).expect("link authored alias into managed output");
+    fs::remove_file(&output_alias).expect("remove initial output alias");
+    symlink(&redirected_parent, &output_alias).expect("retarget output parent after Ready");
+
+    let original_config = fs::read(&config_path).expect("read original project config");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&original_config).expect("parse original config");
+    config["pages"][0]["source"] = serde_json::Value::String("content/preview-output.md".into());
+    fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&config).expect("serialize changed config"),
+    )
+    .expect("select generated Markdown through an authored symlink");
+    let failed = wait_event(&events, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    assert!(matches!(failed, PreviewEvent::BuildFailed { .. }));
+    let (headers, body) = request(address, "/", "GET");
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert!(String::from_utf8_lossy(&body).contains("Observatory Catalog"));
+    assert_eq!(
+        fs::read(&generated_markdown).expect("generated Markdown remains readable"),
+        generated_bytes,
+        "the guard rejected the managed source without altering it"
+    );
+    assert!(
+        !matches!(
+            events.recv_timeout(Duration::from_millis(1_000)),
+            Ok(PreviewEvent::BuildFailed { .. })
+        ),
+        "unchanged forbidden selection does not loop"
+    );
+
+    fs::remove_file(&output_alias).expect("remove redirected output alias");
+    symlink(&managed_parent, &output_alias).expect("restore original output parent");
+    fs::write(&config_path, original_config).expect("repair original config selection");
+    wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (repaired_headers, _) = request(address, "/", "GET");
+    assert!(
+        repaired_headers.starts_with("HTTP/1.1 200"),
+        "{repaired_headers}"
+    );
+    service
+        .stop()
+        .expect("preview stops and releases its lease");
+}
+
+#[cfg(unix)]
+#[test]
 fn external_markdown_referent_and_config_symlink_lexical_parent_are_observed() {
     use std::os::unix::fs::symlink;
 
@@ -878,8 +1158,31 @@ fn external_markdown_referent_and_config_symlink_lexical_parent_are_observed() {
     );
     let external = temp.path().join("external-notes.md");
     fs::write(&external, "# External version one\n").expect("write external Markdown");
-    symlink(&external, project.join("content/external.md"))
-        .expect("link project Markdown to external referent");
+    let external_second = temp.path().join("external-notes-second.md");
+    fs::write(&external_second, "# External version two\n")
+        .expect("write same-length second Markdown target");
+    let original_mtime = fs::metadata(&external)
+        .expect("stat first Markdown target")
+        .modified()
+        .expect("read first Markdown timestamp");
+    std::fs::File::options()
+        .write(true)
+        .open(&external_second)
+        .expect("open second Markdown target")
+        .set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+        .expect("match second Markdown target timestamp");
+    assert_eq!(
+        fs::metadata(&external).unwrap().len(),
+        fs::metadata(&external_second).unwrap().len(),
+        "retargeted Markdown has equal length"
+    );
+    assert_eq!(
+        fs::metadata(&external).unwrap().modified().unwrap(),
+        fs::metadata(&external_second).unwrap().modified().unwrap(),
+        "retargeted Markdown has equal modification time"
+    );
+    let external_link = project.join("content/external.md");
+    symlink(&external, &external_link).expect("link project Markdown to external referent");
     let external_contract = temp.path().join("external-contract.json");
     let contract_path = project.join("contracts/catalog.json");
     fs::copy(&contract_path, &external_contract).expect("copy contract to outside input root");
@@ -928,8 +1231,8 @@ fn external_markdown_referent_and_config_symlink_lexical_parent_are_observed() {
     };
     let (_, initial) = request(address, "/", "GET");
     assert!(String::from_utf8_lossy(&initial).contains("External version one"));
-    fs::write(&external, "# External version two\n")
-        .expect("edit outside Markdown referent after Ready");
+    fs::remove_file(&external_link).expect("remove old Markdown symlink");
+    symlink(&external_second, &external_link).expect("retarget Markdown symlink after Ready");
     wait_event(&event_rx, |event| {
         matches!(event, PreviewEvent::Rebuilt { .. })
     });
@@ -979,6 +1282,20 @@ fn initial_failure_returns_without_events_and_releases_preview_lease() {
     let original = fs::read(&config).expect("read valid config");
     fs::write(&config, b"not valid JSON").expect("introduce invalid initial config");
     let output = temp.path().join("preview");
+    let watched = ServeOptions::new(BuildOptions::new(&config, &output))
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let watched_events = std::cell::Cell::new(0);
+    let watched_error = serve(&watched, &PreviewControl::default(), |_| {
+        watched_events.set(watched_events.get() + 1)
+    })
+    .expect_err("watched initial build error returns synchronously");
+    assert!(watched_error.to_string().contains("config"));
+    assert_eq!(
+        watched_events.get(),
+        0,
+        "watched initial failure emits no Ready or BuildFailed event"
+    );
+
     let options = ServeOptions::new(BuildOptions::new(&config, &output))
         .without_watch()
         .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
@@ -1145,6 +1462,35 @@ fn immediate_ready_edit_and_missing_asset_root_recover_from_real_inputs() {
     });
     let (_, body) = request(address, "/assets/second.txt", "GET");
     assert_eq!(body, b"recovered asset");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside_assets = temp.path().join("outside-assets");
+        fs::create_dir(&outside_assets).expect("create outside asset directory");
+        fs::write(outside_assets.join("secret.csv"), b"outside sentinel")
+            .expect("write outside asset sentinel");
+        let held_assets = temp.path().join("author-assets-held");
+        fs::rename(&assets, &held_assets).expect("hold selected asset root");
+        symlink(&outside_assets, &assets).expect("replace asset root with forbidden link");
+        let failure = wait_event(&event_rx, |event| {
+            matches!(event, PreviewEvent::BuildFailed { .. })
+        });
+        assert!(matches!(failure, PreviewEvent::BuildFailed { .. }));
+        let (outside_headers, outside_body) = request(address, "/assets/secret.csv", "GET");
+        assert!(
+            outside_headers.starts_with("HTTP/1.1 404"),
+            "{outside_headers}"
+        );
+        assert_ne!(outside_body, b"outside sentinel");
+
+        fs::remove_file(&assets).expect("remove forbidden selected-root symlink");
+        fs::rename(&held_assets, &assets).expect("restore real selected asset root");
+        wait_event(&event_rx, |event| {
+            matches!(event, PreviewEvent::Rebuilt { .. })
+        });
+    }
 
     worker.stop().expect("service stopped cleanly");
 }
@@ -1427,6 +1773,202 @@ fn same_length_same_mtime_ready_callback_edit_is_published() {
         "published body contains same-stamp edit"
     );
     service.stop().expect("service stops cleanly");
+}
+
+#[test]
+fn generated_source_edit_before_initial_site_index_is_followed_up_without_another_write() {
+    let temp = TempDir::new().expect("build-phase preview fixture");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let page = project.join("content/index.md");
+    let output = temp.path().join("preview-output");
+    let repeated =
+        "The observatory records stable weather measurements for its public catalog.\n\n"
+            .repeat(40_000);
+    fs::write(&page, format!("# Build phase A marker\n\n{repeated}"))
+        .expect("write large valid phase-A Markdown");
+    let options = ServeOptions::new(BuildOptions::new(
+        project.join("config.json"),
+        output.clone(),
+    ))
+    .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, events) = RunningPreview::start(options);
+    let writer_page = page.clone();
+    let writer_output = output.clone();
+    let writer = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let state = writer_output.join(".akibiyori-preview-state/generations");
+        while Instant::now() < deadline {
+            if let Ok(generations) = fs::read_dir(&state) {
+                for generation in generations.flatten() {
+                    let build = generation.path().join("build");
+                    let generated = build.join("source/pages/2f.md");
+                    if fs::read(&generated).is_ok_and(|bytes| {
+                        bytes
+                            .windows(b"Build phase A marker".len())
+                            .any(|window| window == b"Build phase A marker")
+                    }) && !build.join("site/index.html").exists()
+                    {
+                        let repeated = "The observatory records stable weather measurements for its public catalog.\n\n"
+                            .repeat(40_000);
+                        fs::write(
+                            &writer_page,
+                            format!("# Build phase B marker\n\n{repeated}"),
+                        )
+                        .expect("write phase-B authored input while site index is absent");
+                        return true;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+    let ready = match events.recv_timeout(Duration::from_secs(90)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "preview did not reach Ready ({error}); service result: {:?}",
+            service.stop()
+        ),
+    };
+    let (address, first_root) = match ready {
+        PreviewEvent::Ready {
+            address, site_root, ..
+        } => (address, site_root),
+        other => panic!("expected initial Ready, got {other:?}"),
+    };
+    assert!(
+        writer.join().expect("phase-B writer thread joins"),
+        "writer observed generated phase A while no site index existed"
+    );
+    let (_, first_body) = request(address, "/", "GET");
+    assert!(
+        String::from_utf8_lossy(&first_body).contains("Build phase A marker"),
+        "first published generation came from the already-generated A source"
+    );
+    let rebuilt = wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let second_root = match rebuilt {
+        PreviewEvent::Rebuilt { site_root } => site_root,
+        _ => unreachable!(),
+    };
+    assert_ne!(first_root, second_root);
+    let (_, second_body) = request(address, "/", "GET");
+    assert!(
+        String::from_utf8_lossy(&second_body).contains("Build phase B marker"),
+        "the real build-time edit receives a follow-up with no further source write"
+    );
+    service
+        .stop()
+        .expect("preview stops after the real follow-up");
+}
+
+#[test]
+fn cancellation_during_real_retired_generation_prune_keeps_committed_heads() {
+    let temp = TempDir::new().expect("late cancellation fixture");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let page = project.join("content/index.md");
+    let output = temp.path().join("preview-output");
+    let options = ServeOptions::new(BuildOptions::new(
+        project.join("config.json"),
+        output.clone(),
+    ))
+    .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, events) = RunningPreview::start(options);
+    let ready = events
+        .recv_timeout(Duration::from_secs(60))
+        .expect("initial generation reaches Ready");
+    let first_root = match ready {
+        PreviewEvent::Ready { site_root, .. } => site_root,
+        other => panic!("expected initial Ready, got {other:?}"),
+    };
+    let first_generation = first_root
+        .ancestors()
+        .find(|path| path.join(".generation.json").is_file())
+        .expect("find actual generation marker")
+        .to_path_buf();
+
+    fs::write(&page, b"# Second complete generation\n\nFirst edit.\n")
+        .expect("write first generation edit");
+    let second = wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let second_root = match second {
+        PreviewEvent::Rebuilt { site_root } => site_root,
+        _ => unreachable!(),
+    };
+    let second_generation = second_root
+        .ancestors()
+        .find(|path| path.join(".generation.json").is_file())
+        .expect("find second actual generation marker")
+        .to_path_buf();
+    assert_ne!(first_generation, second_generation);
+
+    let payload = first_generation.join("cancel-phase-payload");
+    fs::create_dir(&payload).expect("create task-owned prune payload directory");
+    const FILES: usize = 8_000;
+    for index in 0..FILES {
+        fs::write(payload.join(format!("{index:05}.bin")), [index as u8; 256])
+            .expect("write bounded prune phase payload");
+    }
+    let state = first_generation
+        .parent()
+        .and_then(Path::parent)
+        .expect("find preview state directory");
+    let heads_path = state.join("heads.json");
+
+    fs::write(&page, b"# Third complete generation\n\nSecond edit.\n")
+        .expect("write second generation edit");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut count_at_cancel = 0usize;
+    while Instant::now() < deadline {
+        let count = fs::read_dir(&payload)
+            .map(|entries| entries.filter_map(Result::ok).count())
+            .unwrap_or(0);
+        if count > 0 && count < FILES {
+            count_at_cancel = count;
+            service.control.cancel();
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        count_at_cancel > 0 && count_at_cancel < FILES,
+        "observed real partial remove_dir_all progress before cancellation: {count_at_cancel}/{FILES}"
+    );
+    service
+        .stop()
+        .expect("cancellation joins service after synchronous prune");
+
+    let heads: serde_json::Value =
+        serde_json::from_slice(&fs::read(&heads_path).expect("read committed preview heads"))
+            .expect("parse actual preview heads record");
+    let current = heads["current"].as_str().expect("current generation head");
+    let previous = heads["previous"]
+        .as_str()
+        .expect("previous generation head");
+    assert_ne!(current, previous);
+    for head in [current, previous] {
+        let generation = state.join("generations").join(head);
+        assert!(generation.is_dir(), "committed generation remains: {head}");
+        assert!(generation.join(".generation.json").is_file());
+    }
+    assert!(
+        !matches!(events.try_recv(), Ok(PreviewEvent::Rebuilt { .. })),
+        "the success committed during cancellation was not announced or published"
+    );
+    assert!(
+        count_at_cancel > 0,
+        "payload still existed when cancellation was requested"
+    );
 }
 
 #[test]
