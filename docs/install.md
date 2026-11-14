@@ -7,9 +7,9 @@ Akibiyori 0.1.0-rc1 is a pre-release candidate. Check whether that exact version
 - Rust 1.95, the exercised toolchain and declared minimum.
 - Cobalt 0.20.4 and Pagefind 1.5.2 are optional when an external executable is explicitly selected.
 
-The default Cargo-built Akibiyori includes pinned Cobalt and Pagefind library engines and needs no separate native-tool installation for complete site builds. The registered 0.1.0-rc1 package is an earlier candidate and still requires both executables; the bundled-engine behavior described here is unreleased next-candidate source behavior.
+The default Cargo-built Akibiyori includes pinned Cobalt and Pagefind library engines and the `live-preview` feature, so complete site builds and local preview need no separate native-tool installation. The registered 0.1.0-rc1 package is an earlier candidate and still requires both build executables; bundled engines and live preview described here are unreleased next-candidate source behavior.
 
-The bundled engines are enabled by the default Cargo feature `bundled-build`. Installing or building with `--no-default-features` instead selects the `cobalt` and `pagefind` commands from `PATH` when no explicit executable is supplied.
+The bundled engines are enabled by the default Cargo feature `bundled-build`; local preview uses optional pinned `tiny_http`, `notify`, `ctrlc` and `mime_guess` dependencies in the default `live-preview` feature. Installing or building with `--no-default-features` omits both features, so the `serve` command is unavailable and empty build-engine selections resolve `cobalt` and `pagefind` from `PATH`. To enable preview with external tools instead of bundled engines, build with `--no-default-features --features live-preview`; the external Cobalt and Pagefind executables must be installed.
 
 To select external tools, install Cobalt from its [official guide](https://cobalt-org.github.io/getting-started/) or with its pinned crate command:
 

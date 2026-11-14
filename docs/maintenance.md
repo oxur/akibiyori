@@ -36,16 +36,16 @@ The file-to-URL mapping shows which directory belongs at the server root:
 | `make docs` | `target/project-docs-build/site/docs/index.html` | `/docs/` |
 | `make docs-prefix` | `target/project-docs-prefix-build/site/akibiyori-docs/docs/index.html` | `/akibiyori-docs/docs/` |
 
-For both builds, serve the containing `site/` directory. For the prefix build, serving `site/akibiyori-docs/` as the server root strips the `akibiyori-docs` path segment, while generated links and assets still request URLs beginning with `/akibiyori-docs/`; those requests then look for a second `akibiyori-docs/` child and fail. The copyable Python 3 preview commands and exact local URLs are in the [project Docs overview](../).
+For local iteration, use `akibiyori serve --config config.json --output target/preview`; it builds and serves the project, watches declared runtime inputs, and keeps the last successful tree after a later build error. Add `--base-path /weather-docs` for a prefix. The preview service maps prefixed URLs to the matching generated subtree. Changes to the compiled Akibiyori renderer or theme resources require a new binary.
 
-For a standalone site, keep authored content and custom files in the original project directory. Akibiyori's config has no generic asset-copy option, so copy author-owned assets into a new output only after the build succeeds:
+For an ordinary static `build`, keep authored content and custom files in the original project directory. Akibiyori's config has no generic asset-copy setting, so copy author-owned assets into a new output only after the build succeeds. The `serve --assets DIR` option can stage a selected directory during local preview:
 
 ```sh
 akibiyori build --config config.json --output target/local-build
 cp -R assets target/local-build/site/assets
 ```
 
-For a prefixed output, stage files beneath the prefix in the site tree. For example, with `--base-path /weather-docs`, copy to `target/prefix-build/site/weather-docs/assets/`. The physical-to-URL mapping is:
+For a prefixed static output, stage files beneath the prefix in the site tree. For example, with `--base-path /weather-docs`, copy to `target/prefix-build/site/weather-docs/assets/`. The physical-to-URL mapping is:
 
 | Output file | Public URL |
 | --- | --- |
@@ -56,7 +56,7 @@ For a prefixed output, stage files beneath the prefix in the site tree. For exam
 
 Do not copy over generated CSS, scripts, fonts or the Pagefind bundle. For a direct Cobalt pipeline, run `akibiyori generate`, copy the original `assets/` into generated `source/`, run `cobalt build --config _cobalt.yml --destination ../site` from that source directory, then run `pagefind --site target/manual-build/site`. Cobalt copies non-page source files into its destination. This leaves authors editing the original input and keeps generated Cobalt source disposable. Pagefind searches the resulting HTML, not the contents of arbitrary downloads.
 
-To revise content, build into a new output directory, such as `target/local-build-v2`. The CLI requires an absent or empty output root. A later Cobalt/Pagefind failure can leave partial output; inspect it and remove only a task-owned directory. Do not overwrite or adopt an unrelated directory, and do not use blanket cleanup commands. Serve the containing `site/` directory as the preview root; for prefixed builds, serving the inner prefix directory would drop the URL prefix.
+To revise content as a static deployment build, use a new output directory such as `target/local-build-v2`. The ordinary build CLI requires an absent or empty output root. A later Cobalt/Pagefind failure can leave partial output; inspect it and remove only a task-owned directory. Do not overwrite or adopt an unrelated directory, and do not use blanket cleanup commands. For manual preview of static output, serve the containing `site/` directory; for prefixed builds, serving the inner prefix directory would drop the URL prefix.
 
 ## Respect output ownership
 

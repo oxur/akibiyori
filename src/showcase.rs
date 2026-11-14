@@ -80,6 +80,29 @@ pub(crate) struct ShowcaseContext {
     pub composition_root: String,
     pub theme_root: PathBuf,
 }
+
+/// Files read by showcase selection, including every sibling config and the
+/// central theme manifest's typed asset declarations.
+pub(crate) fn preview_inputs(options: &ShowcaseOptions) -> Vec<PathBuf> {
+    let mut paths = vec![options.manifest.clone()];
+    let Ok(bytes) = fs::read(&options.manifest) else {
+        return paths;
+    };
+    let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
+        return paths;
+    };
+    let root = manifest_root(&options.manifest).unwrap_or_else(|_| PathBuf::from("."));
+    paths.extend(
+        manifest
+            .sites
+            .into_iter()
+            .map(|site| root.join(site.config)),
+    );
+    if let Some(theme) = manifest.theme {
+        paths.extend(theme.preview_inputs(&root));
+    }
+    paths
+}
 #[derive(Debug, Serialize)]
 struct PublicLink {
     label: String,

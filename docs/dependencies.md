@@ -1,6 +1,6 @@
 # Dependencies and support
 
-Akibiyori builds with a pinned Rust dependency graph. This unreleased next-candidate source links the pinned Cobalt and Pagefind Rust libraries by default; explicit executable overrides remain available. The registered 0.1.0-rc1 candidate still uses separately installed native tools. The maintainers and Akibiyori contributors review these inputs when preparing each release and when updating an engine or bundled resource.
+Akibiyori builds with a pinned Rust dependency graph. This unreleased next-candidate source links the pinned Cobalt and Pagefind Rust libraries by default and includes the optional `live-preview` feature; explicit executable overrides remain available. The registered 0.1.0-rc1 candidate still uses separately installed native tools and does not include live preview. The maintainers and Akibiyori contributors review these inputs when preparing each release and when updating an engine or bundled resource.
 
 ## Supported build hosts
 
@@ -17,9 +17,11 @@ The workflow checks the archive SHA-256 values before extracting the named Cobal
 
 ## Rust dependencies and security review
 
-The direct Rust dependencies are declared in `Cargo.toml` and resolved by `Cargo.lock`. The generator uses Ammonia 4.2.5 for its fixed HTML allowlist, pulldown-cmark 0.13.6 for Markdown, Syntect 5.2.0 for bounded code highlighting, and yaml-rust2 0.13.0 for supported YAML input. The default `bundled-build` feature adds cobalt-bin 0.20.4, cobalt-config 0.19.9, Pagefind 1.5.2 and Tokio 1 for the owned worker runtime. Cobalt is dual MIT/Apache-2.0; Pagefind is MIT. Cargo Audit checks the locked Rust graph against the RustSec advisory database; it does not scan native executables, browser bundles or every possible use of a dependency.
+The direct Rust dependencies are declared in `Cargo.toml` and resolved by `Cargo.lock`. The generator uses Ammonia 4.2.5 for its fixed HTML allowlist, pulldown-cmark 0.13.6 for Markdown, Syntect 5.2.0 for bounded code highlighting, and yaml-rust2 0.13.0 for supported YAML input. The default `bundled-build` feature adds cobalt-bin 0.20.4, cobalt-config 0.19.9, Pagefind 1.5.2 and Tokio 1 for the owned worker runtime. The default `live-preview` feature links tiny_http 0.12.0, notify 8.2.0, ctrlc 3.5.0 and mime_guess 2.0.5; these provide the real local HTTP server, OS watcher, CLI signal handler and content-type table. Cobalt is dual MIT/Apache-2.0; Pagefind is MIT. Cargo Audit checks the locked Rust graph against the RustSec advisory database; it does not scan native executables, browser bundles or every possible use of a dependency.
 
-The Arc17 candidate scan used cargo-audit 0.23.0 with RustSec database commit `4ef2df8e806a65e2f1ecc14f56f51249062b23d6` (2026-11-13). It scanned 386 crate dependencies and found no vulnerability advisories. It reported five allowed warnings for unmaintained crates, with no fixed upgrades listed:
+The S02 candidate scan used cargo-audit 0.23.0 with RustSec database commit `4ef2df8e806a65e2f1ecc14f56f51249062b23d6` (2026-11-13). It scanned 413 crate dependencies and found no vulnerability advisories. It reported five allowed warnings for unmaintained crates, with no fixed upgrades listed. The complete run is retained at `target/arc17/slice02/cargo-audit-current.log`.
+
+The expanded bundled-engine graph scan from S01 contained 386 crate dependencies and the same five maintenance warnings, before adding the preview HTTP and filesystem watcher dependencies. The older 150-package graph is also retained as an earlier historical scan; neither scan substitutes for the current candidate result.
 
 | Crate | Advisory | Dependency path |
 | --- | --- | --- |
@@ -53,6 +55,6 @@ At each release, maintainers and Akibiyori contributors should:
 2. Check upstream Rust release notes, Cobalt and Pagefind release pages, runner labels, archive names, archive digests and required archive members.
 3. Review Pagefind's pinned source tag and lockfiles; verify package archive integrity, license text and provenance before updating any selected browser component.
 4. Refresh the recorded source versions, notice bytes, workflow pins and public documentation together, preserving existing license text and attribution.
-5. Run `make check`, `make example`, `make example-prefix`, `make docs`, `make docs-prefix`, and `cargo publish --dry-run --locked` on the clean candidate; inspect the generated notices in root and prefixed sites.
+5. Run `make check`, `make example`, `make example-prefix`, `make docs`, `make docs-prefix`, `make serve-docs`, `make serve-docs-prefix`, and `cargo publish --dry-run --locked` on the clean candidate; inspect the generated notices in root and prefixed sites.
 
 The workflow audits on pushes, pull requests and manual dispatch; it has no scheduled scan. Maintainers own the review at every dependency or release update. A passing local Docker build does not establish that GitHub-hosted CI has passed, and package dry-run success does not publish the crate. The registry command remains gated on its separately authorized release.

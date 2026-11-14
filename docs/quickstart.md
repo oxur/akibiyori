@@ -8,33 +8,22 @@ Install the local candidate as described in [Install](../install/). Copy the com
 cp -R /path/to/akibiyori/examples/starter-site /path/to/weather-docs
 cd /path/to/weather-docs
 akibiyori --version
-akibiyori build --config config.json --output target/local-build
-cp -R assets target/local-build/site/assets
+akibiyori serve --config config.json --output target/local-preview --assets assets
 ```
 
 The starter contains `config.json`, `contracts/weather.json`, `content/index.md`, `content/guide.md`, `content/reference.md`, and `assets/`. The configuration reads contract and Markdown source paths relative to itself. Its authored routes are `/`, `/guide/reading-a-reading/`, and the required `/reference/` overview; routes are public URLs, not source filenames. The home page uses a relative guide link and shows the station image. The guide links back to the API operation and model and has a stable `#sample-readings` heading anchor.
 
-Akibiyori does not have an asset-copy setting. After the build, copy the starter's author-owned `assets/` directory to the **absent** `target/local-build/site/assets/` destination. That adds the image and CSV without replacing generated styles, scripts or fonts. In the finished tree, `site/assets/station.svg` is available at `/assets/station.svg`; from the guide route, `../../assets/station.svg` and `../../assets/sample-readings.csv` resolve to those files.
-
-Preview from the site root:
-
-```sh
-python3 -m http.server 8000 --bind 127.0.0.1 --directory target/local-build/site
-```
-
-Open <http://127.0.0.1:8000/> and follow the guide's image and CSV download links. Stop the server with Ctrl+C before starting another preview.
+`serve` runs the complete build and keeps the local site available while it watches the declared author inputs. `--assets assets` copies this starter's image and CSV into the served `assets/` directory on each successful build. Open <http://127.0.0.1:8000/> and follow the guide's image and CSV download links. A successful edit publishes a complete new site; an invalid edit reports an error while the last successful site stays available. Stop the service with Ctrl+C.
 
 ### Build below a URL prefix
 
-For a site hosted below `/weather-docs/`, make a separate fresh build and stage the same assets at the prefixed physical location:
+For a site hosted below `/weather-docs/`, start a separate preview with its own output root:
 
 ```sh
-akibiyori build --config config.json --output target/prefix-build --base-path /weather-docs
-cp -R assets target/prefix-build/site/weather-docs/assets
-python3 -m http.server 8000 --bind 127.0.0.1 --directory target/prefix-build/site
+akibiyori serve --config config.json --output target/prefix-preview --base-path /weather-docs --assets assets
 ```
 
-Open <http://127.0.0.1:8000/weather-docs/>. Keep `site/` as the server root: `site/weather-docs/index.html` maps to `/weather-docs/`, and `site/weather-docs/assets/station.svg` maps to `/weather-docs/assets/station.svg`. Deploy the appropriate completed `site/` subtree for your host's mount point; DNS and hosting configuration are outside this example. When you finish previewing, press Ctrl+C in that terminal before continuing to the manual or rebuild commands below.
+Open <http://127.0.0.1:8000/weather-docs/>. The preview serves the correct prefix route and copies assets under that prefix. For deployment, use the ordinary `build` command and deploy the completed `site/` subtree appropriate for your host's mount point; DNS and hosting configuration are outside this example. Press Ctrl+C before continuing to the manual build below.
 
 ### Generate Cobalt source directly
 
@@ -51,50 +40,39 @@ Cobalt mirrors non-page source files into its destination. Pagefind indexes the 
 
 ### Rebuild after editing a page
 
-After stopping any active preview server, return to the external `weather-docs` directory. Append an ordinary paragraph to the original guide, then build and stage assets into a new output. The prior `target/local-build` stays available for comparison:
+While `serve` is running in the external `weather-docs` directory, edit the original guide. The preview rebuilds after the saved input changes; no separate copy or build command is needed. If the edit makes the input invalid, the last good site remains available until the next valid edit. To make a separate deployable comparison build, stop the preview and use a fresh output:
 
 ```sh
 printf '\n\nThis guide now includes a fresh local field note.\n' >> content/guide.md
 akibiyori build --config config.json --output target/local-build-v2
 cp -R assets target/local-build-v2/site/assets
-python3 -m http.server 8000 --bind 127.0.0.1 --directory target/local-build-v2/site
 ```
 
-Open <http://127.0.0.1:8000/> to preview the new output, then stop the server with Ctrl+C. The new build leaves the previous output unchanged. Always edit the original source and choose an absent or intentionally empty output; partial engine failures need inspection rather than blanket deletion.
+The new build leaves the previous output unchanged. To inspect this manually built output, Python 3's `http.server` is optional; serve the containing `target/local-build-v2/site` directory. Always edit the original source and choose an absent or intentionally empty output; partial engine failures need inspection rather than blanket deletion.
 
 Use one visible H1 per page. This starter has no authored frontmatter; if adding frontmatter, use one complete leading `---` block. Akibiyori strips it and emits its own complete Cobalt metadata with `templated: false`. Use route-relative links rather than source filenames or localhost URLs so navigation keeps working under the prefix. The authored Markdown is trusted site source; do not place untrusted input in it. See [Author Markdown](../authoring/) and [Configure a site](../configuration/) for the complete rules.
 
 ## Contributor builds
 
-## Build Akibiyori's project docs
+## Preview Akibiyori's project docs
 
 From the repository root, build these docs with the default bundled engines:
 
 ```sh
-make docs
+make serve-docs
 ```
 
-The generated Cobalt project is in `target/project-docs-build/source`; the finished site is in `target/project-docs-build/site`. Preview with Python 3:
+This target builds and serves the project docs with a separate marked preview root. Open <http://127.0.0.1:8000/docs/> and press Ctrl+C when finished. It watches the declared runtime author inputs; changes to Akibiyori's compiled-in renderer or theme assets require rebuilding the CLI.
+
+To preview below a URL path such as `/akibiyori-docs/`, use:
 
 ```sh
-python3 -m http.server 8000 --bind 127.0.0.1 --directory target/project-docs-build/site
+make serve-docs-prefix
 ```
 
-Open <http://127.0.0.1:8000/docs/>. Leave the server running while you browse, then press Ctrl+C in that terminal to stop it before running the next commands. Python 3 is only needed for preview.
+The leading path is the URL prefix, so `/docs/` becomes `/akibiyori-docs/docs/`. `PREVIEW_HOST` and `PREVIEW_PORT` can change the local bind address and port.
 
-For a build that will be served below a URL path such as `/akibiyori-docs/`, run:
-
-```sh
-make docs-prefix
-```
-
-The leading path is the URL prefix, so `/docs/` becomes `/akibiyori-docs/docs/`. This target writes to the separate `target/project-docs-prefix-build/` directory. Its generated source is in `source/`; the finished site is in `site/`. Preview from that containing site directory:
-
-```sh
-python3 -m http.server 8000 --bind 127.0.0.1 --directory target/project-docs-prefix-build/site
-```
-
-Open <http://127.0.0.1:8000/akibiyori-docs/docs/>. For example, `site/akibiyori-docs/docs/index.html` maps to that URL when the containing `site/` directory is the server root. See the [project Docs overview](../) and [Build and maintain](../maintenance/) for the full output mapping and explanation. The [installation guide](../install/) explains external-tool overrides.
+Open <http://127.0.0.1:8000/akibiyori-docs/docs/>. The ordinary `make docs` and `make docs-prefix` targets remain available when you need static output for inspection or deployment. See [Build and maintain](../maintenance/) for output mapping and [Install](../install/) for optional external-tool overrides.
 
 ## Build the Observatory tutorial
 

@@ -13,11 +13,15 @@ mod openapi;
 mod render;
 mod schema_reading;
 mod schema_resources;
+#[cfg(feature = "live-preview")]
+mod serve;
 mod showcase;
 mod theme;
 
 pub use build::{BuildOptions, BuildReport, build, build_with_options, build_with_showcase};
 pub use error::Error;
+#[cfg(feature = "live-preview")]
+pub use serve::{PreviewControl, PreviewEvent, ServeOptions, serve};
 pub use showcase::ShowcaseOptions;
 pub use theme::ThemePresentation;
 
@@ -48,6 +52,10 @@ pub struct GenerationOptions {
 }
 
 impl GenerationOptions {
+    pub(crate) fn preview_showcase(&self) -> Option<&ShowcaseOptions> {
+        self.showcase.as_ref()
+    }
+
     /// Override the presentation declared in the configuration.
     ///
     /// ```

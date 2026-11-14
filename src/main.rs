@@ -1,3 +1,4 @@
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use akibiyori::{BuildOptions, GenerationOptions, ShowcaseOptions, ThemePresentation};
@@ -70,6 +71,36 @@ enum Command {
         /// Require the showcase manifest to contain exactly these comma-separated site IDs.
         #[arg(long)]
         showcase_expected_sites: Option<String>,
+    },
+    /// Build and serve a local preview, watching authored inputs for changes.
+    #[cfg(feature = "live-preview")]
+    Serve {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = "target/akibiyori-preview")]
+        output: PathBuf,
+        #[arg(long, default_value = "")]
+        base_path: String,
+        #[arg(long, value_enum)]
+        theme_mode: Option<ThemePresentation>,
+        #[arg(long, value_parser = OsStringValueParser::new().map(PathBuf::from))]
+        cobalt: Option<PathBuf>,
+        #[arg(long, value_parser = OsStringValueParser::new().map(PathBuf::from))]
+        pagefind: Option<PathBuf>,
+        #[arg(long)]
+        showcase_manifest: Option<PathBuf>,
+        #[arg(long)]
+        showcase_site: Option<String>,
+        #[arg(long)]
+        showcase_expected_sites: Option<String>,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
+        #[arg(long)]
+        assets: Option<PathBuf>,
+        #[arg(long)]
+        no_watch: bool,
     },
 }
 
@@ -150,6 +181,66 @@ fn main() -> std::process::ExitCode {
                     }
                     std::process::ExitCode::SUCCESS
                 }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
+        #[cfg(feature = "live-preview")]
+        Command::Serve {
+            config,
+            output,
+            base_path,
+            theme_mode,
+            cobalt,
+            pagefind,
+            showcase_manifest,
+            showcase_site,
+            showcase_expected_sites,
+            host,
+            port,
+            assets,
+            no_watch,
+        } => {
+            let showcase = match showcase_options(showcase_manifest, showcase_site) {
+                Ok(showcase) => showcase,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            let generation = make_generation_options(theme_mode, showcase, showcase_expected_sites);
+            let mut build = BuildOptions::new(config, output);
+            build.base_path = base_path;
+            build.cobalt = cobalt.unwrap_or_default();
+            build.pagefind = pagefind.unwrap_or_default();
+            let mut options = akibiyori::ServeOptions::new(build)
+                .with_generation_options(generation)
+                .with_address(SocketAddr::new(host, port));
+            if let Some(assets) = assets {
+                options = options.with_assets(assets);
+            }
+            if no_watch {
+                options = options.without_watch();
+            }
+            let control = akibiyori::PreviewControl::default();
+            let signal_control = control.clone();
+            if let Err(error) = ctrlc::set_handler(move || signal_control.cancel()) {
+                eprintln!("error: failed to install Ctrl-C handler: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+            match akibiyori::serve(&options, &control, |event| match event {
+                akibiyori::PreviewEvent::Ready { url, .. } => println!("preview ready: {url}"),
+                akibiyori::PreviewEvent::Rebuilt { site_root } => {
+                    println!("preview rebuilt: {}", site_root.display())
+                }
+                akibiyori::PreviewEvent::BuildFailed { message } => {
+                    eprintln!("preview build failed: {message}")
+                }
+                other => eprintln!("preview event: {other:?}"),
+            }) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("error: {error}");
                     std::process::ExitCode::FAILURE

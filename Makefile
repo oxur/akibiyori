@@ -81,8 +81,12 @@ DOCS_OUTPUT := target/project-docs-build
 DOCS_MARKER := target/project-docs-build.owned
 DOCS_PREFIX_OUTPUT := target/project-docs-prefix-build
 DOCS_PREFIX_MARKER := target/project-docs-prefix-build.owned
+PREVIEW_HOST ?= 127.0.0.1
+PREVIEW_PORT ?= 8000
+PREVIEW_DOCS_OUTPUT := target/preview/docs
+PREVIEW_DOCS_PREFIX_OUTPUT := target/preview/docs-prefix
 
-.PHONY: icons compile fmt check test docs docs-prefix demo-site demo-site-prefix example example-prefix package-check reference-example reference-example-prefix planets-example planets-example-prefix kubernetes-example kubernetes-example-prefix petstore-example petstore-example-prefix clean-example theme-example theme-example-prefix clean-theme-example theme-builtin-example theme-builtin-example-prefix clean-theme-builtin-example theme-pair-example theme-pair-example-prefix clean-theme-pair-example theme-demo-example theme-demo-example-prefix clean-theme-demo-example planets-light-example planets-light-example-prefix clean-planets-light-example planets-system-example planets-system-example-prefix clean-planets-system-example house-example house-example-prefix forest-example forest-example-prefix botanist-example botanist-example-prefix clean-botanist-example pacific-example pacific-example-prefix clean-pacific-example
+.PHONY: icons compile fmt check test docs docs-prefix serve-docs serve-docs-prefix demo-site demo-site-prefix example example-prefix package-check reference-example reference-example-prefix planets-example planets-example-prefix kubernetes-example kubernetes-example-prefix petstore-example petstore-example-prefix clean-example theme-example theme-example-prefix clean-theme-example theme-builtin-example theme-builtin-example-prefix clean-theme-builtin-example theme-pair-example theme-pair-example-prefix clean-theme-pair-example theme-demo-example theme-demo-example-prefix clean-theme-demo-example planets-light-example planets-light-example-prefix clean-planets-light-example planets-system-example planets-system-example-prefix clean-planets-system-example house-example house-example-prefix forest-example forest-example-prefix botanist-example botanist-example-prefix clean-botanist-example pacific-example pacific-example-prefix clean-pacific-example
 
 compile:
 	$(CARGO) check
@@ -578,6 +582,14 @@ docs-prefix:
 	fi
 	COBALT="$(COBALT)" PAGEFIND="$(PAGEFIND)" $(CARGO) run --locked -- build --config akibiyori-docs.json --output "$(DOCS_PREFIX_OUTPUT)" --base-path /akibiyori-docs --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)"
 	@printf '%s\n' 'akibiyori:project-docs:prefix:v1' > "$(DOCS_PREFIX_MARKER)"
+
+# These long-running recipes use separate owner-marked preview roots. Ctrl-C stops
+# the CLI; PREVIEW_HOST/PREVIEW_PORT can select a different local address.
+serve-docs:
+	$(CARGO) run --locked -- serve --config akibiyori-docs.json --output "$(PREVIEW_DOCS_OUTPUT)" --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)"
+
+serve-docs-prefix:
+	$(CARGO) run --locked -- serve --config akibiyori-docs.json --output "$(PREVIEW_DOCS_PREFIX_OUTPUT)" --base-path /akibiyori-docs --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)"
 
 DEMO_SITE_ROOT := target/demo-site/root
 DEMO_SITE_PREFIX := target/demo-site/prefix

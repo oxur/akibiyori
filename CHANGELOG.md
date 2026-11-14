@@ -7,13 +7,17 @@
 - Default Cargo builds use pinned Cobalt and Pagefind Rust libraries, so complete site builds do not require separately installed executables.
 - External executable paths remain explicit overrides; disabling default features restores `cobalt` and `pagefind` PATH selection.
 - The synchronous library build supports callers that already have a Tokio runtime by running Pagefind in an owned worker thread and runtime.
+- The default `live-preview` feature adds `akibiyori serve` for one project's real build pipeline, local HTTP preview and watched authored inputs.
+- Successful preview builds replace the served site as a complete generation; later invalid inputs keep the last successful site available for repair.
+- An optional preview asset directory can stage author-owned files without indexing arbitrary downloads.
 
 ### Updated
 
 - Documented the new optional engine dependencies and their effect on the default Rust dependency graph.
 - Kept generation-only use independent of the bundled build engines.
+- Added `make serve-docs` and `make serve-docs-prefix` local workflows while retaining static build targets.
 
-This next-candidate behavior is present only in this source tree. The published 0.1.0-rc1 package remains unchanged and still requires the native executables for site builds.
+This next-candidate behavior is present only in this source tree. The published 0.1.0-rc1 package remains unchanged and still requires the native executables for site builds; it does not provide `serve`.
 
 ## 0.1.0-rc1 — Pre-release (2026-11-13)
 

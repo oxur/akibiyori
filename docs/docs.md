@@ -26,34 +26,20 @@ These pages help site authors install Akibiyori, build a complete starter and ma
 
 The [demo hub](../demos/) assembles four separate public inputs. The Observatory contract is a tutorial for the generated reader; it is not an API reference for Akibiyori's Rust library or command line. The Scalar Galaxy API and its separately credited upstream Fumadocs prose are different destinations. Each demo keeps its own generated routes and search index, and none of the examples is contacted as a live service.
 
-## Build these project docs
+## Preview these project docs
 
-After [installing Akibiyori](install/), run this from the repository root. Its default build engines do not need separately installed Cobalt or Pagefind executables:
-
-```sh
-make docs
-```
-
-This creates `target/project-docs-build/`. Its `source/` directory holds the Cobalt project Akibiyori generates; `site/` holds the finished website to serve or publish. See [Build and maintain](maintenance/) for the full pipeline and optional custom tool locations.
-
-To preview with Python 3, run:
+After [installing Akibiyori](install/), run this from the repository root. The command builds with the configured engines, starts a local server, and watches the declared runtime author inputs:
 
 ```sh
-python3 -m http.server 8000 --bind 127.0.0.1 --directory target/project-docs-build/site
+make serve-docs
 ```
 
-Open <http://127.0.0.1:8000/docs/>. Leave the server running while browsing. Press Ctrl+C in that terminal to stop it before running the next commands. Python 3 is only needed for preview, not for the Make build.
+Open <http://127.0.0.1:8000/docs/>. Press Ctrl+C to stop the service. Changes to Akibiyori's compiled-in renderer or theme resources require rebuilding the CLI.
 
 For a build that will be served below a URL path such as `/akibiyori-docs/`, run:
 
 ```sh
-make docs-prefix
+make serve-docs-prefix
 ```
 
-That leading path is the URL prefix: `/docs/` becomes `/akibiyori-docs/docs/`. This target uses a separate build directory, so it can coexist with `make docs`. Preview it with:
-
-```sh
-python3 -m http.server 8000 --bind 127.0.0.1 --directory target/project-docs-prefix-build/site
-```
-
-Open <http://127.0.0.1:8000/akibiyori-docs/docs/>. The server root maps `site/akibiyori-docs/docs/index.html` to that URL. See [Build and maintain](maintenance/) for the directory tree and why the containing site directory is the right server root.
+That leading path is the URL prefix: `/docs/` becomes `/akibiyori-docs/docs/`. Open <http://127.0.0.1:8000/akibiyori-docs/docs/>. `PREVIEW_HOST` and `PREVIEW_PORT` select the local bind address and port. Ordinary `make docs` and `make docs-prefix` remain for static output used in inspection or deployment. See [Build and maintain](maintenance/) for the generated tree and ownership rules.
