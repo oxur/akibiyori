@@ -4,7 +4,7 @@ These pages help site authors install Akibiyori, build a complete starter and ma
 
 ## Build and learn
 
-- [Install](install/) Akibiyori from a local package, plus Rust, Cobalt and Pagefind from their supported sources.
+- [Install](install/) Akibiyori from a local package and Rust; Cobalt and Pagefind are optional external-tool overrides for ordinary builds.
 - [Quick start](quickstart/) builds the starter site outside the checkout, then shows contributor docs and example recipes.
 - [Author Markdown](authoring/) explains authored pages, route-relative links and generated frontmatter.
 - [Configure a site](configuration/) covers strict JSON configuration and the optional reference-reader settings.
@@ -28,13 +28,13 @@ The [demo hub](../demos/) assembles four separate public inputs. The Observatory
 
 ## Build these project docs
 
-After [installing the build tools](install/), run this from the repository root:
+After [installing Akibiyori](install/), run this from the repository root. Its default build engines do not need separately installed Cobalt or Pagefind executables:
 
 ```sh
 make docs
 ```
 
-This creates `target/project-docs-build/`. Its `source/` directory holds the Cobalt project Akibiyori generates; `site/` holds the finished website to serve or publish. Make finds `cobalt` and `pagefind` on `PATH` by default. See [Build and maintain](maintenance/) for the full pipeline and optional custom tool locations.
+This creates `target/project-docs-build/`. Its `source/` directory holds the Cobalt project Akibiyori generates; `site/` holds the finished website to serve or publish. See [Build and maintain](maintenance/) for the full pipeline and optional custom tool locations.
 
 To preview with Python 3, run:
 

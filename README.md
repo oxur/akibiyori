@@ -56,6 +56,13 @@ Sites can use the bundled Fumadocs or generic neutral-example theme, or provide 
 
 Rust 1.95 is the exercised toolchain and declared `rust-version`; no lower MSRV is claimed. The lockfile is committed. The default bundled build links Cobalt, Pagefind and a Tokio runtime; the library itself exposes a synchronous API and does not change the caller's runtime. The package has no Node, npm, Python, Go, plugin framework or runtime network lookup.
 
+- Ordinary Cargo-built site builds use bundled engines and need no separate Cobalt, Pagefind or ImageMagick executable. The full contributor `make check` also runs explicit-tool compatibility tests with real Cobalt 0.20.4 and Pagefind 1.5.2; optional icon regeneration uses ImageMagick 7's `magick` command (see [icon tooling](docs/icons.md)). To install the compatibility tools from their pinned Rust crates:
+
+  ```sh
+  cargo install cobalt-bin --version 0.20.4 --locked
+  cargo install pagefind --version 1.5.2 --locked
+  ```
+
 - `make compile` checks the Rust package and creates the initial lockfile if needed.
 - `make check` runs formatting, locked check/clippy, docs and tests using the bundled engines by default; tests for explicit executable behavior use the actual Cobalt and Pagefind tools. Set `COBALT` and `PAGEFIND` to executable paths to select external tools.
 - `make example` builds the root example under `target/example/observatory-build/{source,site}`.

@@ -33,7 +33,7 @@ For example, an info callout can put a short explanation beside a generated fiel
 
 ## Build the standalone example
 
-From the repository root, with the supported Cobalt and Pagefind executables available:
+From the repository root, build the standalone example with Akibiyori's default build engines:
 
 ```sh
 make forest-example forest-example-prefix

@@ -4,13 +4,13 @@ This complete neutral starter demonstrates one OpenAPI operation and model, thre
 
 ## Build this site
 
-Install Akibiyori locally and install the supported Cobalt 0.20.4 and Pagefind 1.5.2 tools. Confirm the commands resolve from your shell:
+Install the local next-candidate Akibiyori package and confirm the CLI is available:
 
 ```sh
 akibiyori --version
-cobalt --version
-pagefind --version
 ```
+
+Its default Cargo-built CLI includes the Cobalt 0.20.4 and Pagefind 1.5.2 engines, so this site's ordinary build needs no separate native executables. The registered 0.1.0-rc1 package remains an earlier candidate and still requires both tools. Optional `--cobalt` or `--pagefind` overrides select external executables; see the complete distribution's [installation guide](../../docs/install.md) for the supported pins.
 
 Copy this complete directory to a fresh location outside the Akibiyori checkout, then run the installed CLI and stage this starter's author-owned files:
 

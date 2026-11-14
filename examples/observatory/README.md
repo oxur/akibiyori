@@ -4,7 +4,7 @@ This independently authored, illustrative catalog demonstrates a small OpenAPI c
 
 The contract shows a response envelope, alternative observation models, shared fields, nested references, scalar constraints and recursion. The guide follows the read operation to an observation variant and a nested calibration timestamp.
 
-Build the included Botanist Deploy pair at the root and `/botanist-theme` prefix with the real native tools:
+Build the included Botanist Deploy pair at the root and `/botanist-theme` prefix with Akibiyori's default build engines:
 
 ```sh
 make botanist-example botanist-example-prefix

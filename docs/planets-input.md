@@ -14,6 +14,6 @@ JSON errors identify the input file. When serde decodes a value captured separat
 
 ## Build
 
-Run `make planets-example` for a root deployment or `make planets-example-prefix` for a `/planets-reference` deployment. Both use the configured native Cobalt and Pagefind executables and perform no network fetch during generation. The complete contract contributes 10 path operations, one webhook operation, and 15 named models. The webhook route is a documentation identifier; it does not invent an HTTP destination.
+Run `make planets-example` for a root deployment or `make planets-example-prefix` for a `/planets-reference` deployment. Both use the default build engines and perform no network fetch during generation. The complete contract contributes 10 path operations, one webhook operation, and 15 named models. The webhook route is a documentation identifier; it does not invent an HTTP destination.
 
 The Planets configuration also opts operation pages into the reference columns layout, sanitized description Markdown, and HTTPS-only Markdown images. Read-only request and response examples are labeled as provided or schema-derived; they are never validated or sent. A schema-derived sample is a bounded reading aid, not a payload generator. JSON examples can be derived from source examples/defaults and writable/required schema fields; an XML sample is shown only when the input provides one. The operation reader and its limits are documented in [the reference-reader guide](../reference-reader/).

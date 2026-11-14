@@ -48,7 +48,7 @@ The following snippets use ordinary fenced code blocks, so the existing highligh
 }
 ```
 
-From the repository root, with Cobalt and Pagefind available on `PATH`, this builds the Observatory tutorial with a mounted path:
+From the repository root, this builds the Observatory tutorial with a mounted path using Akibiyori's default build engines:
 
 ```sh
 cargo run --locked -- build \

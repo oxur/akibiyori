@@ -17,12 +17,20 @@ To select external tools, install Cobalt from its [official guide](https://cobal
 cargo install cobalt-bin --version 0.20.4 --locked
 ```
 
-Download the native Pagefind 1.5.2 archive for your platform from its [official release](https://github.com/pagefind/pagefind/releases/tag/v1.5.2), then check the commands that will actually resolve:
+Download the native Pagefind 1.5.2 archive for your platform from its [official release](https://github.com/pagefind/pagefind/releases/tag/v1.5.2), or install its pinned Rust crate:
+
+```sh
+cargo install pagefind --version 1.5.2 --locked
+```
+
+Then check the commands that will actually resolve:
 
 ```sh
 cobalt --version
 pagefind --version
 ```
+
+Contributors running the full `make check` need both supported executables for its real explicit-tool compatibility tests. Ordinary default site builds need neither. Optional icon regeneration uses ImageMagick 7's `magick` command; see [icon tooling](icons/).
 
 ## Check for an existing CLI
 
