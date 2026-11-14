@@ -516,11 +516,44 @@ pub(crate) fn resolve_prospective(path: &Path) -> Result<PathBuf, Error> {
                 absolute.display()
             )));
         }
-        Ok(_) => return crate::input::resolve_prospective(&absolute),
+        Ok(_) => {
+            return absolute
+                .canonicalize()
+                .map_err(|error| Error::read(&absolute, error));
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(Error::read(&absolute, error)),
     }
-    crate::input::resolve_prospective(&absolute)
+    let mut ancestor = absolute.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let name = ancestor.file_name().ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "cannot resolve prospective preview output {}",
+                        absolute.display()
+                    ))
+                })?;
+                suffix.push(name.to_os_string());
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "cannot resolve prospective preview output {}",
+                        absolute.display()
+                    ))
+                })?;
+            }
+            Err(error) => return Err(Error::read(ancestor, error)),
+        }
+    }
+    let mut physical = ancestor
+        .canonicalize()
+        .map_err(|error| Error::read(ancestor, error))?;
+    for part in suffix.into_iter().rev() {
+        physical.push(part);
+    }
+    Ok(physical)
 }
 
 fn validate_boundaries(

@@ -185,7 +185,25 @@ impl ProtectedInputPolicy {
     ) -> Result<(), Error> {
         let mut path = absolute_normalized(root)?;
         self.reject_output_path(&path, label)?;
-        for component in relative.components() {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(()),
+            Ok(metadata) => {
+                let physical = path
+                    .canonicalize()
+                    .map_err(|error| Error::read(&path, error))?;
+                self.reject_output_path(&physical, label)?;
+                if !metadata.is_dir() {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.check_allowed(&path, label)?;
+                return Ok(());
+            }
+            Err(error) => return Err(Error::read(&path, error)),
+        }
+        let components = relative.components().collect::<Vec<_>>();
+        for (index, component) in components.iter().enumerate() {
             let Component::Normal(name) = component else {
                 return Err(Error::Invalid(format!(
                     "{label} path must be relative and contain only normal components"
@@ -195,11 +213,18 @@ impl ProtectedInputPolicy {
             self.reject_output_path(&path, label)?;
             match fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => return Ok(()),
-                Ok(_) => {
+                Ok(metadata) => {
                     let physical = path
                         .canonicalize()
                         .map_err(|error| Error::read(&path, error))?;
                     self.reject_output_path(&physical, label)?;
+                    let terminal = index + 1 == components.len();
+                    if (!terminal && !metadata.is_dir()) || (terminal && !metadata.is_file()) {
+                        // Structural invalidity belongs to the confined-role
+                        // collector, which records this node opaquely and
+                        // watches its trusted parent for repair.
+                        return Ok(());
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     self.check_allowed(&path, label)?;
@@ -281,48 +306,72 @@ fn absolute_normalized(path: &Path) -> Result<PathBuf, Error> {
 /// This is used only to compare a candidate with the managed preview root.
 pub(crate) fn resolve_prospective(path: &Path) -> Result<PathBuf, Error> {
     let absolute = absolute_normalized(path)?;
-    match absolute.canonicalize() {
-        Ok(canonical) => return Ok(canonical),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(Error::read(&absolute, error)),
+    resolve_prospective_inner(&absolute, 32)
+}
+
+fn resolve_prospective_inner(path: &Path, links_left: usize) -> Result<PathBuf, Error> {
+    if links_left == 0 {
+        return Err(Error::Invalid(format!(
+            "too many symbolic links while resolving input {}",
+            path.display()
+        )));
     }
-    let mut resolved = PathBuf::new();
-    let mut missing = VecDeque::<std::ffi::OsString>::new();
-    for component in absolute.components() {
-        match component {
-            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
-            Component::RootDir => resolved.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !missing.is_empty() {
+    if let Ok(canonical) = path.canonicalize() {
+        return Ok(canonical);
+    }
+    let mut ancestor = path;
+    let mut suffix = VecDeque::new();
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target =
+                    fs::read_link(ancestor).map_err(|error| Error::read(ancestor, error))?;
+                let mut resolved = if target.is_absolute() {
+                    target
+                } else {
+                    ancestor.parent().unwrap_or(Path::new("/")).join(target)
+                };
+                for name in &suffix {
+                    resolved.push(name);
+                }
+                return resolve_prospective_inner(&absolute_normalized(&resolved)?, links_left - 1);
+            }
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if matches!(
+                    ancestor.components().next_back(),
+                    Some(Component::CurDir | Component::ParentDir)
+                ) {
                     return Err(Error::Invalid(format!(
-                        "cannot resolve a parent segment after a missing input component in {}",
-                        absolute.display()
+                        "cannot resolve a dot segment after a missing input component in {}",
+                        path.display()
                     )));
                 }
-                resolved.pop();
-            }
-            Component::Normal(name) if missing.is_empty() => {
-                let candidate = resolved.join(name);
-                match fs::symlink_metadata(&candidate) {
-                    Ok(_) => {
-                        resolved = candidate
-                            .canonicalize()
-                            .map_err(|error| Error::read(&candidate, error))?;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        missing.push_back(name.to_os_string());
-                    }
-                    Err(error) => return Err(Error::read(&candidate, error)),
+                let Some(name) = ancestor.file_name() else {
+                    return Err(Error::read(path, error));
+                };
+                if name == "." || name == ".." {
+                    return Err(Error::Invalid(format!(
+                        "cannot resolve a dot segment after a missing input component in {}",
+                        path.display()
+                    )));
                 }
+                suffix.push_front(name.to_os_string());
+                let Some(parent) = ancestor.parent() else {
+                    return Err(Error::read(path, error));
+                };
+                ancestor = parent;
             }
-            Component::Normal(name) => missing.push_back(name.to_os_string()),
+            Err(error) => return Err(Error::read(ancestor, error)),
         }
     }
-    for name in missing {
-        resolved.push(name);
+    let mut physical = ancestor
+        .canonicalize()
+        .map_err(|error| Error::read(ancestor, error))?;
+    for name in suffix {
+        physical.push(name);
     }
-    Ok(resolved)
+    Ok(physical)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -985,9 +1034,54 @@ fn yaml_error(path: &Path, marker: Marker, message: impl std::fmt::Display) -> E
 
 #[cfg(test)]
 mod tests {
-    use super::{Limits, parse_json, parse_yaml, read_contract};
+    use super::{Limits, parse_json, parse_yaml, read_contract, resolve_prospective};
     use serde_json::Value;
     use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn prospective_input_resolves_dangling_links_and_rejects_loops_and_ambiguous_dot_segments() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("prospective input fixture");
+        let real = temp.path().join("real");
+        std::fs::create_dir(&real).expect("create real target parent");
+        let target = real.canonicalize().unwrap().join("missing").join("page.md");
+        let alias = temp.path().join("alias");
+        symlink(real.join("missing"), &alias).expect("create dangling directory alias");
+
+        let resolved = resolve_prospective(&alias.join("page.md"))
+            .expect("ordinary input resolver follows a dangling symlink prospectively");
+        assert_eq!(resolved, target);
+        std::fs::create_dir(real.join("missing")).expect("create missing target directory");
+        std::fs::write(&target, b"recovered").expect("create missing target file");
+        assert_eq!(resolve_prospective(&alias.join("page.md")).unwrap(), target);
+
+        let loop_a = temp.path().join("loop-a");
+        let loop_b = temp.path().join("loop-b");
+        symlink(&loop_b, &loop_a).expect("create first loop link");
+        symlink(&loop_a, &loop_b).expect("create second loop link");
+        assert!(resolve_prospective(&loop_a.join("page.md")).is_err());
+
+        let ambiguous = temp.path().join("absent").join("..").join("sibling.md");
+        let error =
+            resolve_prospective(&ambiguous).expect_err("missing parent dot segment is ambiguous");
+        assert!(error.to_string().contains("dot segment"), "{error}");
+    }
+
+    #[test]
+    fn prospective_input_resolves_existing_work_parent_dot_segment() {
+        let temp = tempfile::tempdir().expect("prospective input dot fixture");
+        let work = temp.path().join("work");
+        std::fs::create_dir(&work).expect("create existing work directory");
+        let config = temp.path().join("config.json");
+        std::fs::write(&config, b"{}").expect("write config");
+        let raw = work.join("..").join("config.json");
+        assert_eq!(
+            resolve_prospective(&raw).unwrap(),
+            config.canonicalize().unwrap()
+        );
+    }
 
     #[cfg(unix)]
     #[test]

@@ -255,7 +255,7 @@ where
             output.prune(&BTreeSet::new())?;
             return Ok(());
         }
-        if first_attempt.observation != after_initial.observation {
+        if measurement_changed(&first_attempt, &after_initial) {
             initial_follow_up = true;
         }
         if let Some(native) = watcher.as_mut() {
@@ -1836,8 +1836,22 @@ fn add_confined_declared_path(
     relative: &Path,
 ) -> Result<(), Error> {
     let mut prefix = absolute(root)?;
-    add_watch_directory(graph, &prefix);
-    for component in relative.components() {
+    if fs::symlink_metadata(&prefix)
+        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+    {
+        add_watch_directory(graph, &prefix);
+    } else {
+        graph.files.insert(prefix.clone());
+        graph.no_follow.insert(prefix.clone());
+        graph.discovery_errors.insert(
+            prefix.clone(),
+            "confined input root must remain a real directory".into(),
+        );
+        add_safe_lexical_parent_watch(graph, &prefix);
+        return Ok(());
+    }
+    let components = relative.components().collect::<Vec<_>>();
+    for (index, component) in components.iter().enumerate() {
         let Component::Normal(name) = component else {
             return Err(Error::Invalid(format!(
                 "confined preview input must be a relative path without dot segments: {}",
@@ -1848,18 +1862,38 @@ fn add_confined_declared_path(
         graph.files.insert(prefix.clone());
         match fs::symlink_metadata(&prefix) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                graph.no_follow.insert(prefix.clone());
-                graph.discovery_errors.insert(
-                    prefix.clone(),
-                    "confined input paths cannot traverse symbolic links".into(),
+                record_confined_blocker(
+                    graph,
+                    &prefix,
+                    "confined input paths cannot traverse symbolic links",
                 );
-                if let Some(parent) = prefix.parent() {
-                    add_watch_directory(graph, parent);
-                }
                 return Ok(());
             }
-            Ok(metadata) if metadata.is_dir() => add_watch_directory(graph, &prefix),
-            Ok(_) => {}
+            Ok(metadata) if metadata.is_dir() => {
+                if index + 1 == components.len() {
+                    record_confined_blocker(
+                        graph,
+                        &prefix,
+                        "confined input must end at a regular file",
+                    );
+                    return Ok(());
+                }
+                add_watch_directory(graph, &prefix);
+            }
+            Ok(metadata) if metadata.is_file() => {
+                if index + 1 < components.len() {
+                    record_confined_blocker(
+                        graph,
+                        &prefix,
+                        "confined input has a non-directory path component",
+                    );
+                    return Ok(());
+                }
+            }
+            Ok(_) => {
+                record_confined_blocker(graph, &prefix, "confined input must be a regular file");
+                return Ok(());
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 add_watch_parent(graph, &prefix);
                 return Ok(());
@@ -1868,13 +1902,22 @@ fn add_confined_declared_path(
                 graph
                     .discovery_errors
                     .insert(prefix.clone(), error.kind().to_string());
-                add_watch_parent(graph, &prefix);
+                graph.no_follow.insert(prefix.clone());
+                add_safe_lexical_parent_watch(graph, &prefix);
                 return Ok(());
             }
         }
     }
     add_watch_parent(graph, &prefix);
     Ok(())
+}
+
+fn record_confined_blocker(graph: &mut InputGraph, path: &Path, message: &str) {
+    graph.no_follow.insert(path.to_path_buf());
+    graph
+        .discovery_errors
+        .insert(path.to_path_buf(), message.to_owned());
+    add_safe_lexical_parent_watch(graph, path);
 }
 
 /// Arm the nearest trusted lexical ancestor without ever following `path`.
@@ -2325,10 +2368,12 @@ mod tests {
     use super::{
         FollowUpIntent, ProtectedInputPolicy, RequestKey, add_confined_declared_path, copy_tree,
         discover_input_declarations, event_kind_is_relevant, materialize_input_graph,
-        observe_graph, observe_graph_with_no_follow, output, public_url, refresh_inputs,
+        measurement_changed, observe_graph, observe_graph_with_no_follow, output, public_url,
+        refresh_inputs,
     };
     use crate::input::InputDeclarations;
     use crate::{BuildOptions, Error};
+    use notify::Watcher;
     use sha2::Digest;
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
@@ -2685,6 +2730,13 @@ mod tests {
         fs::create_dir_all(path_b.parent().unwrap()).unwrap();
         fs::create_dir_all(path_c.parent().unwrap()).unwrap();
 
+        let mut native = notify::RecommendedWatcher::new(
+            |_: notify::Result<notify::Event>| {},
+            notify::Config::default(),
+        )
+        .expect("create actual RecommendedWatcher");
+        let mut registered = BTreeMap::new();
+
         select_page("content/a/page.md");
         let latest_a = discover_input_declarations(&build, None, &generation, &policy).unwrap();
         let failed_a =
@@ -2695,6 +2747,12 @@ mod tests {
                 .watch_dirs
                 .contains_key(&path_a.parent().unwrap().canonicalize().unwrap())
         );
+        registered = super::apply_watches(&mut native, &failed_a.watch_dirs, &registered)
+            .expect("register actual A and shared dependency watches");
+        let directory_a = path_a.parent().unwrap().canonicalize().unwrap();
+        let directory_b = path_b.parent().unwrap().canonicalize().unwrap();
+        let directory_c = path_c.parent().unwrap().canonicalize().unwrap();
+        assert!(registered.contains_key(&directory_a));
 
         select_page("content/b/page.md");
         let failed_b = refresh_inputs(&build, None, &generation, &last_good, &policy).unwrap();
@@ -2710,6 +2768,10 @@ mod tests {
                 .watch_dirs
                 .contains_key(&path_b.parent().unwrap().canonicalize().unwrap())
         );
+        registered = super::apply_watches(&mut native, &failed_b.watch_dirs, &registered)
+            .expect("retire actual A and register B");
+        assert!(!registered.contains_key(&directory_a));
+        assert!(registered.contains_key(&directory_b));
 
         select_page("content/c/page.md");
         let failed_c = refresh_inputs(&build, None, &generation, &last_good, &policy).unwrap();
@@ -2731,6 +2793,11 @@ mod tests {
                 .watch_dirs
                 .contains_key(&path_c.parent().unwrap().canonicalize().unwrap())
         );
+        registered = super::apply_watches(&mut native, &failed_c.watch_dirs, &registered)
+            .expect("retire actual B and register C");
+        assert!(!registered.contains_key(&directory_a));
+        assert!(!registered.contains_key(&directory_b));
+        assert!(registered.contains_key(&directory_c));
         assert!(super::measurement_changed(&failed_b, &failed_c));
 
         fs::write(&path_c, "# Current recovery input\n").unwrap();
@@ -2888,6 +2955,75 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn request_owned_adoption_detects_same_byte_symlink_identity_after_good_retirement() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("same-byte alias adoption fixture");
+        let root = temp.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let first = root.join("first.md");
+        let second = root.join("second.md");
+        let alias = root.join("current.md");
+        let old_good = root.join("old-good.md");
+        fs::write(&first, b"same bytes\n").unwrap();
+        fs::write(&second, b"same bytes\n").unwrap();
+        fs::write(&old_good, b"last good\n").unwrap();
+        symlink(&first, &alias).unwrap();
+        let policy = test_policy(&temp.path().join("preview"), None).unwrap();
+        let old_scope = InputDeclarations {
+            allowed: BTreeSet::from([old_good.clone()]),
+            ..InputDeclarations::default()
+        };
+        let latest = InputDeclarations {
+            allowed: BTreeSet::from([alias.clone()]),
+            ..InputDeclarations::default()
+        };
+        let scope = old_scope.union(&latest);
+        let mut prior = materialize_input_graph(&policy, scope.clone(), latest.clone()).unwrap();
+        let before = prior.measurements[&RequestKey::Allowed(alias.clone())].nodes[&alias].clone();
+        let mut intent = FollowUpIntent::new(false);
+        intent.begin_attempt();
+        let first_post = materialize_input_graph(&policy, scope, latest.clone()).unwrap();
+        intent.adopt_measurement(&mut prior, first_post, &BTreeSet::new());
+        assert!(
+            !intent.required(false),
+            "equal first post-build observation settles"
+        );
+        let successful = materialize_input_graph(&policy, latest.clone(), latest.clone()).unwrap();
+        intent.adopt_measurement(
+            &mut prior,
+            successful,
+            &super::declaration_request_keys(&old_scope),
+        );
+        assert!(
+            !prior
+                .measurements
+                .contains_key(&RequestKey::Allowed(old_good))
+        );
+        assert!(
+            !intent.required(false),
+            "successful scope retirement settles"
+        );
+
+        fs::remove_file(&alias).unwrap();
+        symlink(&second, &alias).unwrap();
+        let retargeted = materialize_input_graph(&policy, latest.clone(), latest).unwrap();
+        let after =
+            retargeted.measurements[&RequestKey::Allowed(alias.clone())].nodes[&alias].clone();
+        assert_eq!(before.content_sha256, after.content_sha256);
+        assert_ne!(before.canonical, after.canonical);
+        assert_ne!(before.link_target, after.link_target);
+        assert_ne!(before.identity, after.identity);
+        intent.adopt_measurement(&mut prior, retargeted, &BTreeSet::new());
+        assert!(
+            intent.required(false),
+            "same bytes with a new referent remain pending"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn forbidden_asset_symlink_observation_never_reads_its_referent() {
         use std::os::unix::fs::symlink;
 
@@ -2956,6 +3092,199 @@ mod tests {
             fs::read(&outside_file).expect("outside target remains unchanged"),
             b"private stylesheet"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_intermediate_file_is_opaque_and_typed_measurements_beat_flat_map() {
+        use std::fs::File;
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().expect("confined structural blocker fixture");
+        let root = temp.path().join("project");
+        fs::create_dir(&root).expect("create project");
+        let root = root.canonicalize().unwrap();
+        let blocker = root.join("blocker");
+        fs::write(&blocker, b"aaaa").expect("write actual regular-file blocker");
+        let output_root = temp.path().join("preview");
+        let policy = test_policy(&output_root, None).expect("bind output authority");
+        let allowed = InputDeclarations {
+            allowed: BTreeSet::from([blocker.clone()]),
+            ..InputDeclarations::default()
+        };
+        let confined_key = RequestKey::Confined(crate::input::ConfinedInput {
+            root: root.clone(),
+            relative: PathBuf::from("blocker/style.css"),
+        });
+        let confined = InputDeclarations {
+            confined: BTreeSet::from([crate::input::ConfinedInput {
+                root: root.clone(),
+                relative: PathBuf::from("blocker/style.css"),
+            }]),
+            ..InputDeclarations::default()
+        };
+        let combined = allowed.union(&confined);
+        let before = materialize_input_graph(&policy, combined.clone(), combined.clone())
+            .expect("materialize actual mixed-role blocker");
+        let blocked_measurement = &before.measurements[&confined_key];
+        let blocked_node = &blocked_measurement.nodes[&blocker];
+        assert_eq!(blocked_node.kind, super::NodeKind::RegularFile);
+        assert_eq!(blocked_node.canonical, None);
+        assert_eq!(blocked_node.content_sha256, None);
+        assert!(blocked_measurement.errors.contains_key(&blocker));
+        assert!(!before.files.contains(&blocker.join("style.css")));
+        assert!(
+            before
+                .watch_dirs
+                .contains_key(&root.canonicalize().unwrap())
+        );
+
+        let original_time = fs::metadata(&blocker).unwrap().modified().unwrap();
+        let original_identity = fs::metadata(&blocker).unwrap().ino();
+        fs::write(&blocker, b"bbbb").expect("edit blocker bytes in place");
+        File::options()
+            .write(true)
+            .open(&blocker)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(original_time))
+            .expect("restore mtime after equal-length edit");
+        assert_eq!(fs::metadata(&blocker).unwrap().ino(), original_identity);
+
+        let after = materialize_input_graph(&policy, combined.clone(), combined.clone())
+            .expect("remeasure actual mixed-role blocker");
+        assert_eq!(
+            before.observation, after.observation,
+            "flat last-writer view is unchanged"
+        );
+        assert!(measurement_changed(&before, &after));
+        assert_ne!(
+            before.measurements[&RequestKey::Allowed(blocker.clone())].nodes[&blocker]
+                .content_sha256,
+            after.measurements[&RequestKey::Allowed(blocker.clone())].nodes[&blocker]
+                .content_sha256
+        );
+        let after_blocked = &after.measurements[&confined_key].nodes[&blocker];
+        assert_eq!(after_blocked.canonical, None);
+        assert_eq!(after_blocked.content_sha256, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_structural_blockers_are_opaque_and_recover_from_real_materialization() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let temp = TempDir::new().expect("confined blocker recovery fixture");
+        let root = temp.path().join("project");
+        let theme_parent = root.join("themes");
+        let live = theme_parent.join("live");
+        fs::create_dir_all(&live).expect("create authored theme directory");
+        let stylesheet = live.join("style.css");
+        fs::write(&stylesheet, b"body { color: navy; }\n").expect("write valid stylesheet");
+        let policy = test_policy(&temp.path().join("preview"), None).unwrap();
+        let request = crate::input::ConfinedInput {
+            root: root.clone(),
+            relative: PathBuf::from("themes/live/style.css"),
+        };
+        let declarations = InputDeclarations {
+            confined: BTreeSet::from([request.clone()]),
+            ..InputDeclarations::default()
+        };
+        let valid = materialize_input_graph(&policy, declarations.clone(), declarations.clone())
+            .expect("materialize valid confined input");
+        assert!(
+            valid.measurements[&RequestKey::Confined(request.clone())].nodes[&stylesheet]
+                .content_sha256
+                .is_some()
+        );
+
+        let retired_dir = theme_parent.join("live.saved");
+        fs::rename(&live, &retired_dir).expect("preserve old directory outside blocked spelling");
+        fs::write(&live, b"regular file blocker").expect("replace directory with a real file");
+        let blocked = materialize_input_graph(&policy, declarations.clone(), declarations.clone())
+            .expect("materialize recoverable intermediate-file failure");
+        let blocked_measurement = &blocked.measurements[&RequestKey::Confined(request.clone())];
+        let blocker = &blocked_measurement.nodes[&live];
+        assert_eq!(blocker.kind, super::NodeKind::RegularFile);
+        assert_eq!(blocker.canonical, None);
+        assert_eq!(blocker.content_sha256, None);
+        assert!(blocked_measurement.errors.contains_key(&live));
+        assert!(!blocked.files.contains(&stylesheet));
+        assert!(
+            !blocked
+                .watch_dirs
+                .contains_key(&live.canonicalize().unwrap())
+        );
+        assert!(
+            blocked
+                .watch_dirs
+                .contains_key(&theme_parent.canonicalize().unwrap())
+        );
+
+        fs::remove_file(&live).expect("remove intermediate file blocker");
+        fs::rename(&retired_dir, &live).expect("restore authored theme directory");
+        fs::write(&stylesheet, b"body { color: teal; }\n").expect("edit repaired stylesheet");
+        let repaired = materialize_input_graph(&policy, declarations.clone(), declarations)
+            .expect("materialize repaired confined input");
+        assert!(measurement_changed(&blocked, &repaired));
+        assert!(
+            repaired.measurements[&RequestKey::Confined(request)].nodes[&stylesheet]
+                .content_sha256
+                .is_some()
+        );
+
+        let terminal_dir = theme_parent.join("terminal");
+        fs::create_dir(&terminal_dir).expect("create unsupported terminal directory");
+        let terminal_request = crate::input::ConfinedInput {
+            root: root.clone(),
+            relative: PathBuf::from("themes/terminal"),
+        };
+        let terminal_declarations = InputDeclarations {
+            confined: BTreeSet::from([terminal_request.clone()]),
+            ..InputDeclarations::default()
+        };
+        let terminal = materialize_input_graph(
+            &policy,
+            terminal_declarations.clone(),
+            terminal_declarations.clone(),
+        )
+        .unwrap();
+        let terminal_measurement = &terminal.measurements[&RequestKey::Confined(terminal_request)];
+        assert_eq!(
+            terminal_measurement.nodes[&terminal_dir].kind,
+            super::NodeKind::Directory
+        );
+        assert_eq!(terminal_measurement.nodes[&terminal_dir].canonical, None);
+        assert_eq!(
+            terminal_measurement.nodes[&terminal_dir].content_sha256,
+            None
+        );
+        assert!(
+            !terminal
+                .watch_dirs
+                .contains_key(&terminal_dir.canonicalize().unwrap())
+        );
+
+        let fifo = theme_parent.join("fifo.css");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("create actual terminal FIFO");
+        assert!(status.success());
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+        let fifo_request = crate::input::ConfinedInput {
+            root,
+            relative: PathBuf::from("themes/fifo.css"),
+        };
+        let fifo_declarations = InputDeclarations {
+            confined: BTreeSet::from([fifo_request.clone()]),
+            ..InputDeclarations::default()
+        };
+        let fifo_graph =
+            materialize_input_graph(&policy, fifo_declarations.clone(), fifo_declarations).unwrap();
+        let fifo_measurement = &fifo_graph.measurements[&RequestKey::Confined(fifo_request)];
+        assert_eq!(fifo_measurement.nodes[&fifo].kind, super::NodeKind::Other);
+        assert_eq!(fifo_measurement.nodes[&fifo].canonical, None);
+        assert_eq!(fifo_measurement.nodes[&fifo].content_sha256, None);
     }
 
     #[cfg(unix)]
@@ -3209,5 +3538,20 @@ mod tests {
             .expect_err("overlapping output is refused");
         assert!(error.to_string().contains("overlap"));
         assert!(!assets.join("new-parent").exists());
+
+        let work = temp.path().join("work");
+        fs::create_dir(&work).expect("create existing work directory");
+        let ordinary = output::resolve_prospective(&work.join("..").join("preview"))
+            .expect("existing work/.. output path resolves through OS ancestor");
+        assert_eq!(
+            ordinary,
+            temp.path().canonicalize().unwrap().join("preview")
+        );
+
+        let regular = temp.path().join("regular-file");
+        fs::write(&regular, b"file blocks parent traversal").unwrap();
+        let invalid = regular.join("..").join("output");
+        assert!(output::resolve_prospective(&invalid).is_err());
+        assert!(!temp.path().join("output").exists());
     }
 }

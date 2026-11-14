@@ -1064,72 +1064,6 @@ fn cli_rejects_fifo_config_and_showcase_inputs_without_blocking() {
 
 #[cfg(unix)]
 #[test]
-fn post_ready_fifo_authored_input_fails_and_recovers_as_regular_file() {
-    use std::process::Command;
-
-    let temp = TempDir::new().expect("post-Ready FIFO fixture");
-    let project = temp.path().join("project");
-    copy_tree(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
-        &project,
-    );
-    let config_path = project.join("config.json");
-    let output = temp.path().join("preview");
-    let options = ServeOptions::new(BuildOptions::new(&config_path, &output))
-        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-    let (service, events) = RunningPreview::start(options);
-    let ready = wait_event(&events, |event| matches!(event, PreviewEvent::Ready { .. }));
-    let address = match ready {
-        PreviewEvent::Ready { address, .. } => address,
-        other => panic!("expected Ready, got {other:?}"),
-    };
-
-    let fifo = project.join("content/post-ready.md");
-    let fifo_result = Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .expect("create a real post-Ready FIFO");
-    assert!(fifo_result.success());
-    let original = fs::read(&config_path).unwrap();
-    let mut config: serde_json::Value = serde_json::from_slice(&original).unwrap();
-    config["pages"][0]["source"] = serde_json::Value::String("content/post-ready.md".into());
-    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-    let failed = wait_event(&events, |event| {
-        matches!(event, PreviewEvent::BuildFailed { .. })
-    });
-    assert!(matches!(failed, PreviewEvent::BuildFailed { .. }));
-    let (last_good_headers, last_good_body) = request(address, "/", "GET");
-    assert!(
-        last_good_headers.starts_with("HTTP/1.1 200"),
-        "{last_good_headers}"
-    );
-    assert!(String::from_utf8_lossy(&last_good_body).contains("Observatory Catalog"));
-
-    fs::remove_file(&fifo).expect("remove FIFO input without opening it");
-    fs::write(
-        &fifo,
-        "# Repaired from FIFO\n\nA regular file is now available.\n",
-    )
-    .expect("replace FIFO with a real authored Markdown file");
-    let rebuilt = wait_event(&events, |event| {
-        matches!(event, PreviewEvent::Rebuilt { .. })
-    });
-    assert!(matches!(rebuilt, PreviewEvent::Rebuilt { .. }));
-    let (repaired_headers, repaired_body) = request(address, "/", "GET");
-    assert!(
-        repaired_headers.starts_with("HTTP/1.1 200"),
-        "{repaired_headers}"
-    );
-    assert!(String::from_utf8_lossy(&repaired_body).contains("Repaired from FIFO"));
-    fs::write(&config_path, original).expect("restore authored selection");
-    wait_event(&events, |event| {
-        matches!(event, PreviewEvent::Rebuilt { .. })
-    });
-    service.stop().expect("cancel and join repaired preview");
-}
-
-#[cfg(unix)]
-#[test]
 fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
     use std::os::unix::fs::FileTypeExt;
     use std::process::{Child, Command, ExitStatus, Stdio};
@@ -1138,6 +1072,8 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
         child: Option<Child>,
         config: std::path::PathBuf,
         backup: std::path::PathBuf,
+        page: std::path::PathBuf,
+        page_backup: std::path::PathBuf,
     }
 
     impl OwnedCli {
@@ -1174,6 +1110,12 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
             {
                 let _ = fs::remove_file(&self.config);
                 let _ = fs::rename(&self.backup, &self.config);
+            }
+            if fs::symlink_metadata(&self.page).is_ok_and(|metadata| metadata.file_type().is_fifo())
+                && self.page_backup.is_file()
+            {
+                let _ = fs::remove_file(&self.page);
+                let _ = fs::rename(&self.page_backup, &self.page);
             }
         }
     }
@@ -1216,6 +1158,45 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
         }
     }
 
+    fn log_offsets(stdout: &Path, stderr: &Path) -> (u64, u64) {
+        (
+            fs::metadata(stdout).map_or(0, |metadata| metadata.len()),
+            fs::metadata(stderr).map_or(0, |metadata| metadata.len()),
+        )
+    }
+
+    fn wait_log_contains_since(
+        child: &mut Child,
+        stdout: &Path,
+        stderr: &Path,
+        offsets: (u64, u64),
+        needle: &str,
+        timeout: Duration,
+    ) -> (String, String) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let stdout_bytes = fs::read(stdout).unwrap_or_default();
+            let stderr_bytes = fs::read(stderr).unwrap_or_default();
+            let out =
+                String::from_utf8_lossy(stdout_bytes.get(offsets.0 as usize..).unwrap_or_default())
+                    .into_owned();
+            let err =
+                String::from_utf8_lossy(stderr_bytes.get(offsets.1 as usize..).unwrap_or_default())
+                    .into_owned();
+            if out.contains(needle) || err.contains(needle) {
+                return (out, err);
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("owned CLI exited {status} before `{needle}`; stdout={out}; stderr={err}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for `{needle}` after phase boundary; stdout={out}; stderr={err}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     fn make_fifo(path: &Path) {
         let status = Command::new("mkfifo")
             .arg(path)
@@ -1231,7 +1212,9 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
         &project,
     );
     let config = project.join("config.json");
+    let page = project.join("content/index.md");
     let backup = project.join("config.saved.json");
+    let page_backup = project.join("index.saved.md");
     let fifo_staging = project.join("config.fifo");
     let repair_staging = project.join("config.repair.json");
     let output = temp.path().join("preview");
@@ -1257,6 +1240,8 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
         child: Some(child),
         config: config.clone(),
         backup: backup.clone(),
+        page: page.clone(),
+        page_backup: page_backup.clone(),
     };
     let (ready_stdout, ready_stderr) = wait_log_contains(
         cli.child_mut(),
@@ -1276,11 +1261,13 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
 
     fs::copy(&config, &backup).expect("retain a regular repair copy");
     make_fifo(&fifo_staging);
+    let config_fifo_boundary = log_offsets(&stdout_path, &stderr_path);
     fs::rename(&fifo_staging, &config).expect("atomically replace primary config with FIFO");
-    let (_, failure_stderr) = wait_log_contains(
+    let (_, failure_stderr) = wait_log_contains_since(
         cli.child_mut(),
         &stdout_path,
         &stderr_path,
+        config_fifo_boundary,
         "regular file",
         Duration::from_secs(30),
     );
@@ -1295,15 +1282,66 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
     assert!(String::from_utf8_lossy(&still_served_body).contains("Observatory Catalog"));
 
     fs::copy(&backup, &repair_staging).expect("prepare regular config repair");
+    let config_repair_boundary = log_offsets(&stdout_path, &stderr_path);
     fs::rename(&repair_staging, &config).expect("atomically restore regular primary config");
-    let (repaired_stdout, _) = wait_log_contains(
+    let (repaired_stdout, _) = wait_log_contains_since(
         cli.child_mut(),
         &stdout_path,
         &stderr_path,
+        config_repair_boundary,
         "preview rebuilt:",
         Duration::from_secs(60),
     );
     assert!(repaired_stdout.contains("preview rebuilt:"));
+
+    fs::copy(&page, &page_backup).expect("retain regular Markdown repair copy");
+    let body_fifo_staging = project.join("index.fifo");
+    make_fifo(&body_fifo_staging);
+    let body_fifo_boundary = log_offsets(&stdout_path, &stderr_path);
+    fs::rename(&body_fifo_staging, &page).expect("atomically replace Markdown with host FIFO");
+    let (_, body_failure_stderr) = wait_log_contains_since(
+        cli.child_mut(),
+        &stdout_path,
+        &stderr_path,
+        body_fifo_boundary,
+        "regular file",
+        Duration::from_secs(30),
+    );
+    assert!(
+        body_failure_stderr.contains("regular file"),
+        "{body_failure_stderr}"
+    );
+    assert!(fs::symlink_metadata(&page).unwrap().file_type().is_fifo());
+    let (body_last_good_headers, body_last_good) = request(address, "/", "GET");
+    assert!(
+        body_last_good_headers.starts_with("HTTP/1.1 200"),
+        "{body_last_good_headers}"
+    );
+    assert!(String::from_utf8_lossy(&body_last_good).contains("Observatory Catalog"));
+
+    let body_repair_staging = project.join("index.repair.md");
+    fs::write(
+        &body_repair_staging,
+        "# Repaired from FIFO\n\nRegular Markdown is restored.\n",
+    )
+    .expect("write regular Markdown repair");
+    let body_repair_boundary = log_offsets(&stdout_path, &stderr_path);
+    fs::rename(&body_repair_staging, &page).expect("atomically restore regular Markdown");
+    let (body_repaired_stdout, _) = wait_log_contains_since(
+        cli.child_mut(),
+        &stdout_path,
+        &stderr_path,
+        body_repair_boundary,
+        "preview rebuilt:",
+        Duration::from_secs(60),
+    );
+    assert!(body_repaired_stdout.contains("preview rebuilt:"));
+    let (body_repaired_headers, body_repaired) = request(address, "/", "GET");
+    assert!(
+        body_repaired_headers.starts_with("HTTP/1.1 200"),
+        "{body_repaired_headers}"
+    );
+    assert!(String::from_utf8_lossy(&body_repaired).contains("Regular Markdown is restored"));
 
     let status = cli.interrupt_and_wait();
     assert!(
@@ -1880,18 +1918,41 @@ fn initial_pipeline_failure_after_listener_and_watcher_setup_releases_resources(
         let ready = wait_event(&first_events, |event| {
             matches!(event, PreviewEvent::Ready { .. })
         });
-        assert!(matches!(ready, PreviewEvent::Ready { address: bound, .. } if bound == address));
+        let g1_site_root = match ready {
+            PreviewEvent::Ready {
+                address: bound,
+                site_root,
+                ..
+            } if bound == address => site_root,
+            other => panic!("expected G1 Ready on {address}, got {other:?}"),
+        };
         fs::write(&page, "# Prior successful head G2\n\nSecond generation.\n")
             .expect("edit real Markdown to build G2");
-        wait_event(&first_events, |event| {
+        let g2_site_root = match wait_event(&first_events, |event| {
             matches!(event, PreviewEvent::Rebuilt { .. })
-        });
+        }) {
+            PreviewEvent::Rebuilt { site_root } => site_root,
+            other => panic!("expected G2 rebuild, got {other:?}"),
+        };
         first_service.stop().expect("stop after committing G2");
         let heads_path = output.join(".akibiyori-preview-state/heads.json");
         let prior_heads: serde_json::Value =
             serde_json::from_slice(&fs::read(&heads_path).unwrap()).unwrap();
-        assert!(prior_heads["current"].as_str().is_some());
-        assert!(prior_heads["previous"].as_str().is_some());
+        let g2_id = prior_heads["current"].as_str().unwrap().to_owned();
+        let g1_id = prior_heads["previous"].as_str().unwrap().to_owned();
+        assert_ne!(g1_id, g2_id);
+        assert!(g1_site_root.join("index.html").is_file());
+        assert!(g2_site_root.join("index.html").is_file());
+        let marker_path = |id: &str| {
+            output
+                .join(".akibiyori-preview-state/generations")
+                .join(id)
+                .join(".generation.json")
+        };
+        let g1_marker_bytes = fs::read(marker_path(&g1_id)).expect("read G1 marker");
+        let g2_marker_bytes = fs::read(marker_path(&g2_id)).expect("read G2 marker");
+        let g1_index_bytes = fs::read(g1_site_root.join("index.html")).expect("read G1 index");
+        let g2_index_bytes = fs::read(g2_site_root.join("index.html")).expect("read G2 index");
 
         fs::write(&contract, b"not a valid OpenAPI document").expect("corrupt contract body");
         let event_count = std::cell::Cell::new(0);
@@ -1908,7 +1969,41 @@ fn initial_pipeline_failure_after_listener_and_watcher_setup_releases_resources(
             serde_json::from_slice(&fs::read(&heads_path).unwrap()).unwrap();
         assert_eq!(heads["current"], prior_heads["current"]);
         assert_eq!(heads["previous"], prior_heads["previous"]);
-        assert!(heads["latest_failed"].as_str().is_some());
+        assert_eq!(fs::read(marker_path(&g1_id)).unwrap(), g1_marker_bytes);
+        assert_eq!(fs::read(marker_path(&g2_id)).unwrap(), g2_marker_bytes);
+        assert_eq!(
+            fs::read(g1_site_root.join("index.html")).unwrap(),
+            g1_index_bytes
+        );
+        assert_eq!(
+            fs::read(g2_site_root.join("index.html")).unwrap(),
+            g2_index_bytes
+        );
+        let failed_id = heads["latest_failed"].as_str().expect("latest-failed ID");
+        assert_ne!(failed_id, g1_id);
+        assert_ne!(failed_id, g2_id);
+        let owner_id =
+            serde_json::from_slice::<serde_json::Value>(&g1_marker_bytes).unwrap()["owner_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let failed_marker_bytes =
+            fs::read(marker_path(failed_id)).expect("read latest-failed marker");
+        let failed_marker: serde_json::Value =
+            serde_json::from_slice(&failed_marker_bytes).unwrap();
+        assert_eq!(failed_marker["version"], 1);
+        assert_eq!(failed_marker["owner_id"], owner_id);
+        assert_eq!(failed_marker["generation_id"], failed_id);
+
+        let mut rebound = None;
+        for _ in 0..50 {
+            if let Ok(listener) = TcpListener::bind(address) {
+                rebound = Some(listener);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(rebound.expect("same fixed address is bindable after initial failure"));
 
         fs::write(&contract, original_contract).expect("repair contract at same path");
         let (service, events) = RunningPreview::start(options);
@@ -1959,6 +2054,74 @@ fn occupied_preview_port_returns_without_events_and_releases_output_lease() {
     service
         .stop()
         .expect("retry acquires released preview lease");
+}
+
+#[test]
+fn raw_existing_parent_dot_segments_work_and_regular_file_parent_paths_fail_before_mutation() {
+    let temp = TempDir::new().expect("raw path semantics fixture");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let project_work = project.join("work");
+    let output_work = temp.path().join("work");
+    fs::create_dir(&project_work).unwrap();
+    fs::create_dir(&output_work).unwrap();
+    let raw_config = project_work.join("..").join("config.json");
+    let raw_output = output_work.join("..").join("preview");
+    let options = ServeOptions::new(BuildOptions::new(raw_config, raw_output))
+        .without_watch()
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, events) = RunningPreview::start(options);
+    assert!(matches!(
+        wait_event(&events, |event| matches!(event, PreviewEvent::Ready { .. })),
+        PreviewEvent::Ready { .. }
+    ));
+    service
+        .stop()
+        .expect("stop preview with valid raw work/.. paths");
+
+    let blocker = temp.path().join("regular-file");
+    fs::write(&blocker, b"not a directory").unwrap();
+    let blocked_config = blocker.join("..").join("config.json");
+    let blocked_config_output = temp.path().join("blocked-config-output");
+    fs::create_dir(&blocked_config_output).unwrap();
+    let sentinel = blocked_config_output.join("keep.txt");
+    fs::write(&sentinel, b"preserve me").unwrap();
+    let config_events = std::cell::Cell::new(0);
+    let config_error = serve(
+        &ServeOptions::new(BuildOptions::new(&blocked_config, &blocked_config_output))
+            .without_watch(),
+        &PreviewControl::default(),
+        |_| config_events.set(config_events.get() + 1),
+    )
+    .expect_err("regular file/../config is rejected");
+    assert!(
+        config_error.to_string().contains("config")
+            || config_error.to_string().contains("Not a directory")
+    );
+    assert_eq!(config_events.get(), 0);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"preserve me");
+
+    let blocked_output = blocker.join("..").join("blocked-preview");
+    let output_events = std::cell::Cell::new(0);
+    let output_error = serve(
+        &ServeOptions::new(BuildOptions::new(
+            project.join("config.json"),
+            &blocked_output,
+        ))
+        .without_watch(),
+        &PreviewControl::default(),
+        |_| output_events.set(output_events.get() + 1),
+    )
+    .expect_err("regular file/../output is rejected");
+    assert!(
+        output_error.to_string().contains("Not a directory")
+            || output_error.to_string().contains("preview output")
+    );
+    assert_eq!(output_events.get(), 0);
+    assert!(!temp.path().join("blocked-preview").exists());
 }
 
 #[test]
@@ -2056,6 +2219,94 @@ fn immediate_ready_edit_and_missing_asset_root_recover_from_real_inputs() {
     }
 
     worker.stop().expect("service stopped cleanly");
+}
+
+#[test]
+fn service_retires_superseded_missing_body_paths_and_recovers_current_c() {
+    fn select_missing_page(config: &Path, staging: &Path, source: &str) {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+        value["pages"][0]["source"] = serde_json::Value::String(source.to_owned());
+        fs::write(staging, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        fs::rename(staging, config).expect("atomically select complete config");
+    }
+
+    fn assert_quiet(events: &PreviewEvents, duration: Duration) {
+        match events.recv_timeout(duration) {
+            Ok(PreviewEvent::BuildFailed { message }) => {
+                panic!("unchanged current C emitted another BuildFailed: {message}")
+            }
+            Ok(PreviewEvent::Rebuilt { site_root }) => {
+                panic!(
+                    "unchanged current C rebuilt unexpectedly: {}",
+                    site_root.display()
+                )
+            }
+            Ok(other) => panic!("unexpected event while expecting quiet: {other:?}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(error) => panic!("preview event stream ended during quiet window: {error}"),
+        }
+    }
+
+    let temp = TempDir::new().expect("superseded missing-path service fixture");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let config = project.join("config.json");
+    let staging = project.join("config.next.json");
+    let missing_a = project.join("content/a/page.md");
+    let missing_b = project.join("content/b/page.md");
+    let missing_c = project.join("content/c/page.md");
+    for path in [&missing_a, &missing_b, &missing_c] {
+        fs::create_dir_all(path.parent().unwrap()).expect("create distinct existing parent");
+    }
+    let options = ServeOptions::new(BuildOptions::new(&config, temp.path().join("preview")))
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, events) = RunningPreview::start(options);
+    let ready = wait_event(&events, |event| matches!(event, PreviewEvent::Ready { .. }));
+    let address = match ready {
+        PreviewEvent::Ready { address, .. } => address,
+        other => panic!("expected initial Ready, got {other:?}"),
+    };
+
+    for path in [
+        "content/a/page.md",
+        "content/b/page.md",
+        "content/c/page.md",
+    ] {
+        select_missing_page(&config, &staging, path);
+        let failed = wait_event(&events, |event| {
+            matches!(event, PreviewEvent::BuildFailed { .. })
+        });
+        assert!(matches!(failed, PreviewEvent::BuildFailed { .. }));
+        let (headers, body) = request(address, "/", "GET");
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        assert!(String::from_utf8_lossy(&body).contains("Observatory Catalog"));
+    }
+
+    // The monotonic watcher reconciliation deadline is <=1s, and these
+    // unchanged windows include multiple opportunities independent of hints.
+    assert_quiet(&events, Duration::from_millis(2300));
+    fs::write(&missing_a, "# Superseded A\n").expect("create a superseded failed input");
+    assert_quiet(&events, Duration::from_millis(1300));
+
+    fs::write(&missing_c, "# Current C Recovery\n\nC is now available.\n")
+        .expect("create current C without another config edit");
+    match events
+        .recv_timeout(Duration::from_secs(60))
+        .expect("current C rebuild event")
+    {
+        PreviewEvent::Rebuilt { .. } => {}
+        other => panic!("expected current C Rebuilt, got {other:?}"),
+    }
+    let (headers, body) = request(address, "/", "GET");
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert!(String::from_utf8_lossy(&body).contains("Current C Recovery"));
+    service
+        .stop()
+        .expect("stop service after current C recovery");
 }
 
 #[cfg(unix)]
