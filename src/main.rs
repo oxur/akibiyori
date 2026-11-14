@@ -1,3 +1,4 @@
+#[cfg(feature = "live-preview")]
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -97,9 +98,12 @@ enum Command {
         host: IpAddr,
         #[arg(long, default_value_t = 8000)]
         port: u16,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Merge a dedicated asset directory into the served assets tree"
+        )]
         assets: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Build and serve once without watching input changes")]
         no_watch: bool,
     },
 }

@@ -81,6 +81,15 @@ pub enum Error {
         /// Contextual engine or runtime failure.
         message: String,
     },
+    /// The preview failed and also encountered an error while releasing its owned resources.
+    #[error("{primary}; preview cleanup also failed: {cleanup}")]
+    PreviewCleanup {
+        /// Primary service failure retained for callers that inspect the error chain.
+        #[source]
+        primary: Box<Error>,
+        /// Contextual cleanup failures.
+        cleanup: String,
+    },
 }
 
 impl Error {

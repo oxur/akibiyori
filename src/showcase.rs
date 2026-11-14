@@ -83,6 +83,7 @@ pub(crate) struct ShowcaseContext {
 
 /// Files read by showcase selection, including every sibling config and the
 /// central theme manifest's typed asset declarations.
+#[cfg(feature = "live-preview")]
 pub(crate) fn preview_inputs(options: &ShowcaseOptions) -> Vec<PathBuf> {
     let mut paths = vec![options.manifest.clone()];
     let Ok(bytes) = fs::read(&options.manifest) else {

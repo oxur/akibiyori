@@ -93,7 +93,7 @@ akibiyori build \
   --showcase-expected-sites docs,observatory,planets,kubernetes,petstore
 ```
 
-The pair is optional on both `generate` and `build`; omitting both preserves the ordinary single-site build, and supplying only one is an error. Rust callers use `ShowcaseOptions { manifest, site }` with `generate_with_showcase` or `build_with_showcase`. Existing `generate`, `build`, and `BuildOptions` callers do not need to change.
+The pair is optional on `generate`, `build`, and `serve`; omitting both preserves the ordinary single-site build, and supplying only one is an error. Rust callers use `ShowcaseOptions { manifest, site }` with `generate_with_showcase`, `build_with_showcase`, or through `ServeOptions::with_generation_options`. Existing `generate`, `build`, and `BuildOptions` callers do not need to change.
 
 `--showcase-expected-sites` is an optional comma-delimited exact set for a caller that owns a fixed assembly. Empty IDs, duplicate IDs, missing or extra manifest members, or using the constraint without showcase context fail before output writes. General showcase generation can omit the constraint. Rust callers can compose it with `GenerationOptions::with_showcase_expected_sites(Vec<String>)`.
 
@@ -103,4 +103,4 @@ Demo theme choices are displayed by label in case-insensitive natural alphabetic
 
 ## Theme selection
 
-Theme presentation is configured for the whole site. Deploy is the default: omit `theme` to retain the Fumadocs Dark default, or select a Dark/Light pair from the bundled `fumadocs`, `neutral-example`, or local version-1 catalog. Set `theme.presentation` to `demo` to expose every catalog profile and set `theme.demo_default` to a valid catalog profile ID. The visitor `mode` remains the Deploy preference; Demo's initial profile comes from `demo_default`. Both `generate` and `build` accept `--theme-mode deploy|demo` to override the presentation. Local manifests use the same strict role and asset contract. See the [theme authoring guide](../themes/) and its [canonical reader design-system map](../design-system/).
+Theme presentation is configured for the whole site. Deploy is the default: omit `theme` to retain the Fumadocs Dark default, or select a Dark/Light pair from the bundled `fumadocs`, `neutral-example`, or local version-1 catalog. Set `theme.presentation` to `demo` to expose every catalog profile and set `theme.demo_default` to a valid catalog profile ID. The visitor `mode` remains the Deploy preference; Demo's initial profile comes from `demo_default`. `generate`, `build`, and `serve` accept `--theme-mode deploy|demo` to override the presentation. Local manifests use the same strict role and asset contract. See the [theme authoring guide](../themes/) and its [canonical reader design-system map](../design-system/).

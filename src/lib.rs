@@ -52,6 +52,7 @@ pub struct GenerationOptions {
 }
 
 impl GenerationOptions {
+    #[cfg(feature = "live-preview")]
     pub(crate) fn preview_showcase(&self) -> Option<&ShowcaseOptions> {
         self.showcase.as_ref()
     }

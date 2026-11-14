@@ -28,13 +28,13 @@ The [demo hub](../demos/) assembles four separate public inputs. The Observatory
 
 ## Preview these project docs
 
-After [installing Akibiyori](install/), run this from the repository root. The command builds with the configured engines, starts a local server, and watches the declared runtime author inputs:
+After [installing Akibiyori](install/), run this from the repository root. The command builds with the configured engines, starts a local server, and watches the declared runtime author inputs. Re-running it may reuse its matching preview-managed output; ordinary static build roots must be absent or empty. Changes to compiled renderer or theme resources require stopping the process, rebuilding the CLI, and rerunning `make serve-docs` to launch the new binary:
 
 ```sh
 make serve-docs
 ```
 
-Open <http://127.0.0.1:8000/docs/>. Press Ctrl+C to stop the service. Changes to Akibiyori's compiled-in renderer or theme resources require rebuilding the CLI.
+Open <http://127.0.0.1:8000/docs/>. Press Ctrl+C to stop the service. `PREVIEW_HOST` and `PREVIEW_PORT` select the bind address and port; use the printed Ready URL when choosing a custom port.
 
 For a build that will be served below a URL path such as `/akibiyori-docs/`, run:
 

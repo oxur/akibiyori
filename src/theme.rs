@@ -125,6 +125,7 @@ impl ThemePresentation {
 impl ThemeSelection {
     /// Return the files that participate in resolving this selection. This uses
     /// the same typed manifests and relative-path rules as the build pipeline.
+    #[cfg(feature = "live-preview")]
     pub(crate) fn preview_inputs(&self, config_root: &Path) -> Vec<PathBuf> {
         let sources: Vec<&ThemeSource> = self
             .catalog
@@ -133,36 +134,31 @@ impl ThemeSelection {
             .unwrap_or_else(|| self.source.iter().collect());
         let mut result = Vec::new();
         for source in sources {
-            let (manifest_path, bundled) = match source {
-                ThemeSource::Builtin(name) if name == "neutral-example" => (
-                    PathBuf::from("examples/observatory/themes/neutral-example/theme.json"),
-                    true,
-                ),
-                ThemeSource::File(path) => (path.clone(), false),
-                _ => continue,
+            let ThemeSource::File(manifest_path) = source else {
+                // Built-in themes are compiled bytes and have no filesystem inputs.
+                continue;
             };
-            let full_manifest = config_root.join(&manifest_path);
+            let full_manifest = config_root.join(manifest_path);
             result.push(full_manifest.clone());
-            let bytes = if bundled {
-                include_bytes!("../examples/observatory/themes/neutral-example/theme.json").to_vec()
-            } else {
-                match std::fs::read(&full_manifest) {
-                    Ok(bytes) => bytes,
-                    Err(_) => continue,
-                }
+            let bytes = match read_icon_input(config_root, manifest_path, "theme manifest") {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
             };
             let Ok(manifest) = serde_json::from_slice::<ThemeManifest>(&bytes) else {
                 continue;
             };
-            let parent = full_manifest.parent().unwrap_or(config_root);
+            if manifest.validate().is_err() {
+                continue;
+            }
+            let parent = manifest_path.parent().unwrap_or_else(|| Path::new(""));
             if let Some(stylesheet) = manifest.stylesheet {
-                result.push(parent.join(stylesheet));
+                result.push(config_root.join(parent.join(stylesheet)));
             }
             for asset in manifest.assets {
-                result.push(parent.join(asset.source));
+                result.push(config_root.join(parent.join(asset.source)));
             }
             for face in manifest.font_faces {
-                result.push(parent.join(face.source));
+                result.push(config_root.join(parent.join(face.source)));
             }
         }
         result

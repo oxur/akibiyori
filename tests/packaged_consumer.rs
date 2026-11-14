@@ -2,9 +2,13 @@ use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -18,6 +22,108 @@ fn checked(output: Output, what: &str) -> Output {
         String::from_utf8_lossy(&output.stderr)
     );
     output
+}
+
+struct InstalledPreview {
+    child: Option<Child>,
+    lines: mpsc::Receiver<String>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl InstalledPreview {
+    fn start(mut command: Command) -> Self {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start installed preview CLI");
+        let stdout = child.stdout.take().expect("capture preview stdout");
+        let (sender, lines) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|count| count > 0) {
+                if sender.send(line.clone()).is_err() {
+                    break;
+                }
+                line.clear();
+            }
+        });
+        Self {
+            child: Some(child),
+            lines,
+            reader: Some(reader),
+        }
+    }
+
+    fn ready_url(&self) -> String {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(120))
+                .expect("installed preview prints Ready before timeout");
+            if let Some(url) = line.trim().strip_prefix("preview ready: ") {
+                return url.to_owned();
+            }
+        }
+    }
+
+    fn stop(mut self) {
+        let child = self.child.as_mut().expect("preview child is present");
+        let interrupt = Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .expect("send real interrupt signal to installed CLI");
+        assert!(interrupt.success(), "interrupt signal was delivered");
+        let status = child.wait().expect("wait for interrupted preview CLI");
+        self.child.take();
+        assert!(status.success(), "preview CLI exits cleanly after Ctrl-C");
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("stdout reader finishes");
+        }
+    }
+}
+
+impl Drop for InstalledPreview {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+fn installed_http_get(url: &str, path: &str) -> (String, Vec<u8>) {
+    let authority = url
+        .strip_prefix("http://")
+        .expect("preview URL uses HTTP")
+        .split('/')
+        .next()
+        .expect("preview URL authority");
+    let address: SocketAddr = authority.parse().expect("numeric preview address");
+    let mut stream = TcpStream::connect(address).expect("connect to installed preview");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("set preview response timeout");
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .expect("send installed preview request");
+    let mut bytes = Vec::new();
+    stream
+        .read_to_end(&mut bytes)
+        .expect("read installed preview response");
+    let split = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("HTTP response headers");
+    (
+        String::from_utf8_lossy(&bytes[..split]).into_owned(),
+        bytes[split + 4..].to_vec(),
+    )
 }
 
 fn cargo() -> OsString {
@@ -514,6 +620,67 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
     assert!(!external_real.starts_with(&checkout_real));
     assert!(!external_real.starts_with(&package_source_real));
     copy_tree(&package_source.join("examples/starter-site"), &site_source);
+    let caller_assets = external.join("assets");
+    fs::create_dir_all(&caller_assets).expect("create caller-cwd assets directory");
+    fs::write(caller_assets.join("download.csv"), b"packaged,preview\n")
+        .expect("write caller-cwd preview asset");
+    let mut installed_previews = Vec::new();
+    for (name, prefix, route) in [
+        ("root", None, "/"),
+        ("prefix", Some("/package-prefix"), "/package-prefix/"),
+    ] {
+        let preview_output = external
+            .join("target")
+            .join(format!("installed-preview-{name}"));
+        let mut command = Command::new("akibiyori");
+        command
+            .args(["serve", "--config"])
+            .arg(site_source.join("config.json"))
+            .args(["--output"])
+            .arg(&preview_output)
+            .args([
+                "--assets",
+                "assets",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--no-watch",
+            ]);
+        if let Some(prefix) = prefix {
+            command.args(["--base-path", prefix]);
+        }
+        command
+            .env("PATH", &cli_path)
+            .env_remove("PAGEFIND_UNSTABLE_INDEX_CHUNK_SIZE")
+            .current_dir(&external);
+        let preview = InstalledPreview::start(command);
+        let url = preview.ready_url();
+        assert!(url.ends_with(route), "installed preview Ready URL: {url}");
+        let (headers, body) = installed_http_get(&url, route);
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        assert!(String::from_utf8_lossy(&body).contains("Weather"));
+        let asset_path = format!(
+            "{}assets/download.csv",
+            if let Some(prefix) = prefix {
+                format!("{prefix}/")
+            } else {
+                String::new()
+            }
+        );
+        let (asset_headers, asset_body) = installed_http_get(&url, &asset_path);
+        assert!(asset_headers.starts_with("HTTP/1.1 200"), "{asset_headers}");
+        assert_eq!(asset_body, b"packaged,preview\n");
+        preview.stop();
+        installed_previews.push(json!({
+            "kind": name,
+            "url": url,
+            "output": preview_output,
+            "asset_source": caller_assets.clone(),
+            "external_build_tools_on_path": false,
+            "ctrl_c_exit": true,
+        }));
+    }
     let mut build_inventories = Vec::new();
     for (name, base_path) in [("root", ""), ("prefix", "/consumer-preview")] {
         let output = external.join("target").join(format!("{name}-build"));
@@ -940,6 +1107,7 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             "library_generated_source_bytes": library_source_bytes,
             "library_generated_source_sha256": tree_hashes(&library_output),
             "source_independence_output": independence_output,
+            "installed_previews": installed_previews,
         }))
         .expect("serialize receipt")
     )

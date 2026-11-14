@@ -2,10 +2,11 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::mpsc;
-use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use akibiyori::{BuildOptions, PreviewControl, PreviewEvent, ServeOptions, serve};
@@ -23,6 +24,81 @@ fn copy_tree(source: &Path, destination: &Path) {
             fs::copy(entry.path(), target).expect("copy fixture input");
         }
     }
+}
+
+fn find_file_with_extension(root: &Path, extension: &str) -> Option<std::path::PathBuf> {
+    for entry in fs::read_dir(root).ok()? {
+        let entry = entry.ok()?;
+        let kind = entry.file_type().ok()?;
+        if kind.is_dir() {
+            if let Some(found) = find_file_with_extension(&entry.path(), extension) {
+                return Some(found);
+            }
+        } else if kind.is_file()
+            && entry
+                .path()
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+        {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+fn find_file_named_with_prefix(
+    root: &Path,
+    prefix: &str,
+    extension: &str,
+) -> Option<std::path::PathBuf> {
+    for entry in fs::read_dir(root).ok()? {
+        let entry = entry.ok()?;
+        let kind = entry.file_type().ok()?;
+        if kind.is_dir() {
+            if let Some(found) = find_file_named_with_prefix(&entry.path(), prefix, extension) {
+                return Some(found);
+            }
+        } else if kind.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(prefix) && name.ends_with(extension))
+        {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+fn find_file_containing(root: &Path, needle: &[u8]) -> Option<std::path::PathBuf> {
+    for entry in fs::read_dir(root).ok()? {
+        let entry = entry.ok()?;
+        let kind = entry.file_type().ok()?;
+        if kind.is_dir() {
+            if let Some(found) = find_file_containing(&entry.path(), needle) {
+                return Some(found);
+            }
+        } else if kind.is_file()
+            && fs::read(entry.path())
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|window| window == needle))
+        {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+fn assert_mime(address: SocketAddr, path: &str, expected: &str) {
+    let (headers, _) = request(address, path, "GET");
+    assert!(headers.starts_with("HTTP/1.1 200"), "{path}: {headers}");
+    assert!(
+        headers.lines().any(
+            |line| line.to_ascii_lowercase().starts_with("content-type:")
+                && line.to_ascii_lowercase().contains(expected)
+        ),
+        "{path}: expected MIME {expected}; {headers}"
+    );
 }
 
 fn request(address: SocketAddr, path: &str, method: &str) -> (String, Vec<u8>) {
@@ -48,25 +124,75 @@ fn request(address: SocketAddr, path: &str, method: &str) -> (String, Vec<u8>) {
         bytes.extend_from_slice(&buffer[..count]);
         if let Some(split) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
             let header_text = String::from_utf8_lossy(&bytes[..split]);
-            let content_length = header_text
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().ok())
-                        .flatten()
-                })
-                .unwrap_or(0);
-            let expected = if method == "HEAD" { 0 } else { content_length };
-            if bytes.len() >= split + 4 + expected {
+            let content_length = header_text.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            });
+            if method == "HEAD"
+                || content_length.is_some_and(|expected| bytes.len() >= split + 4 + expected)
+            {
                 break split;
             }
         }
     };
-    (
-        String::from_utf8_lossy(&bytes[..split]).into_owned(),
-        bytes[split + 4..].to_vec(),
+    let header_text = String::from_utf8_lossy(&bytes[..split]).into_owned();
+    let body = bytes[split + 4..].to_vec();
+    let body = if header_text
+        .lines()
+        .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
+    {
+        decode_chunked_body(&body)
+    } else {
+        body
+    };
+    (header_text, body)
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::new();
+    let mut rest = raw;
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .expect("chunk-size line");
+        let size_text = std::str::from_utf8(&rest[..line_end]).expect("chunk-size ASCII");
+        let size = usize::from_str_radix(size_text.split(';').next().expect("chunk size"), 16)
+            .expect("valid chunk size");
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        assert!(rest.len() >= size + 2, "complete chunk data");
+        decoded.extend_from_slice(&rest[..size]);
+        assert_eq!(&rest[size..size + 2], b"\r\n", "chunk terminator");
+        rest = &rest[size + 2..];
+    }
+    decoded
+}
+
+fn open_stalled_response(address: SocketAddr, path: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(address).expect("connect stalled preview peer");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("set stalled peer read timeout");
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
     )
+    .expect("send stalled peer request");
+    let mut received = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+        let count = stream.read(&mut buffer).expect("read response headers");
+        assert!(count > 0, "server closed before sending response headers");
+        received.extend_from_slice(&buffer[..count]);
+    }
+    let headers = String::from_utf8_lossy(&received);
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    stream
 }
 
 fn wait_event(
@@ -85,7 +211,101 @@ fn wait_event(
     }
 }
 
+struct RunningPreview {
+    control: PreviewControl,
+    worker: Option<JoinHandle<Result<(), akibiyori::Error>>>,
+}
+
+impl RunningPreview {
+    fn start(options: ServeOptions) -> (Self, mpsc::Receiver<PreviewEvent>) {
+        Self::start_with(options, |_| {})
+    }
+
+    fn start_with<F>(options: ServeOptions, mut on_event: F) -> (Self, mpsc::Receiver<PreviewEvent>)
+    where
+        F: FnMut(PreviewEvent) + Send + 'static,
+    {
+        let control = PreviewControl::default();
+        let worker_control = control.clone();
+        let (event_tx, event_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            serve(&options, &worker_control, |event| {
+                on_event(event.clone());
+                let _ = event_tx.send(event);
+            })
+        });
+        (
+            Self {
+                control,
+                worker: Some(worker),
+            },
+            event_rx,
+        )
+    }
+
+    fn stop(mut self) -> Result<(), akibiyori::Error> {
+        self.control.cancel();
+        self.worker
+            .take()
+            .expect("preview worker is present")
+            .join()
+            .expect("preview worker did not panic")
+    }
+}
+
+impl Drop for RunningPreview {
+    fn drop(&mut self) {
+        self.control.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct NoiseWriter {
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl NoiseWriter {
+    fn start(directory: std::path::PathBuf) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker = thread::spawn(move || {
+            let path = directory.join("untracked-noise.tmp");
+            let mut index = 0;
+            while !worker_stop.load(Ordering::Acquire) {
+                fs::write(&path, index.to_string()).expect("write untracked project noise");
+                index += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = fs::remove_file(path);
+        });
+        Self {
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.join().expect("noise writer did not panic");
+        }
+    }
+}
+
+impl Drop for NoiseWriter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[test]
+#[ignore = "upstream watcher diagnostic; preview behavior is exercised through real service tests"]
 fn recommended_watcher_observes_real_file_changes() {
     let temp = TempDir::new().expect("watch fixture");
     let (tx, rx) = mpsc::channel();
@@ -132,18 +352,16 @@ fn real_server_serves_prefixed_site_and_recovers_after_invalid_edit() {
     build.base_path = "/docs".into();
     let options =
         ServeOptions::new(build).with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-    let control = PreviewControl::default();
-    let thread_control = control.clone();
-    let (event_tx, event_rx) = mpsc::channel();
-    let service = thread::spawn(move || {
-        serve(&options, &thread_control, |event| {
-            let _ = event_tx.send(event);
-        })
-    });
+    let (service, event_rx) = RunningPreview::start(options);
 
-    let ready = wait_event(&event_rx, |event| {
-        matches!(event, PreviewEvent::Ready { .. })
-    });
+    let ready = match event_rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "preview did not reach Ready ({error}); service result: {:?}",
+            service.stop()
+        ),
+    };
+    assert!(matches!(ready, PreviewEvent::Ready { .. }), "{ready:?}");
     let (address, site_root, output_root) = match ready {
         PreviewEvent::Ready {
             address,
@@ -183,6 +401,13 @@ fn real_server_serves_prefixed_site_and_recovers_after_invalid_edit() {
             .contains("cache-control: no-store")
     );
     assert!(String::from_utf8_lossy(&body).contains("Observatory Catalog"));
+    let (mount_headers, _) = request(address, "/docs?next=https://example.invalid/a//b", "GET");
+    assert!(mount_headers.starts_with("HTTP/1.1 308"), "{mount_headers}");
+    assert!(
+        mount_headers.contains("location: /docs/?next=https://example.invalid/a//b")
+            || mount_headers.contains("Location: /docs/?next=https://example.invalid/a//b"),
+        "query bytes are preserved in the exact-prefix slash redirect: {mount_headers}"
+    );
     let (head_headers, head_body) = request(address, "/docs/", "HEAD");
     assert!(head_headers.starts_with("HTTP/1.1 200"), "{head_headers}");
     assert!(head_body.is_empty(), "HEAD response contains no body");
@@ -192,6 +417,23 @@ fn real_server_serves_prefixed_site_and_recovers_after_invalid_edit() {
     assert!(
         bad_utf8_headers.starts_with("HTTP/1.1 400"),
         "{bad_utf8_headers}"
+    );
+    for path in ["/docs/%5c..%5cconfig.json", "/docs/%00", "/docs/%01"] {
+        let (headers, _) = request(address, path, "GET");
+        assert!(headers.starts_with("HTTP/1.1 400"), "{path}: {headers}");
+    }
+    for path in [
+        "/docs/config.json",
+        "/docs/content/index.md",
+        "/docs/.akibiyori-preview-state/owner.json",
+    ] {
+        let (headers, _) = request(address, path, "GET");
+        assert!(headers.starts_with("HTTP/1.1 404"), "{path}: {headers}");
+    }
+    let (listing_headers, _) = request(address, "/docs/pagefind/", "GET");
+    assert!(
+        listing_headers.starts_with("HTTP/1.1 404"),
+        "directories without index files are not listed: {listing_headers}"
     );
     let (method_headers, _) = request(address, "/docs/", "POST");
     assert!(
@@ -222,17 +464,21 @@ fn real_server_serves_prefixed_site_and_recovers_after_invalid_edit() {
 
     let original = fs::read(&page).expect("read authored page");
     fs::remove_file(&page).expect("remove authored page to produce a real build failure");
-    eprintln!("wait initial BuildFailed");
     let initial_failure = wait_event(&event_rx, |event| {
         matches!(event, PreviewEvent::BuildFailed { .. })
     });
-    eprintln!("got initial failure {initial_failure:?}");
+    assert!(matches!(initial_failure, PreviewEvent::BuildFailed { .. }));
+    assert!(
+        !matches!(
+            event_rx.recv_timeout(Duration::from_millis(1_200)),
+            Ok(PreviewEvent::BuildFailed { .. })
+        ),
+        "an unchanged failed observation does not rebuild in a loop"
+    );
     let (last_good_headers, last_good_body) = request(address, "/docs/", "GET");
-    eprintln!("got last good response");
     assert!(last_good_headers.starts_with("HTTP/1.1 200"));
     assert!(String::from_utf8_lossy(&last_good_body).contains("Observatory Catalog"));
     fs::write(&page, original).expect("restore authored page");
-    eprintln!("wait restored-page Rebuilt");
     wait_event(&event_rx, |event| {
         matches!(event, PreviewEvent::Rebuilt { .. })
     });
@@ -248,7 +494,6 @@ fn real_server_serves_prefixed_site_and_recovers_after_invalid_edit() {
             serde_json::to_vec_pretty(&value).expect("encode config"),
         )
         .expect("write changed config");
-        eprintln!("wait failed declaration {missing}");
         let failure = wait_event(&event_rx, |event| {
             matches!(event, PreviewEvent::BuildFailed { .. })
         });
@@ -256,10 +501,41 @@ fn real_server_serves_prefixed_site_and_recovers_after_invalid_edit() {
     }
     fs::write(project.join("content/missing-b.md"), "# Recovered page\n")
         .expect("create current missing dependency");
-    eprintln!("wait missing-b recovery");
     wait_event(&event_rx, |event| {
         matches!(event, PreviewEvent::Rebuilt { .. })
     });
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config_path).expect("read recovered config"))
+            .expect("parse recovered config");
+    value["pages"][0]["source"] =
+        serde_json::Value::String("content/new-level-one/new-level-two/recovered.md".to_owned());
+    fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&value).expect("encode nested missing config"),
+    )
+    .expect("select nested missing page");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    fs::create_dir(project.join("content/new-level-one")).expect("create first recovered parent");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    fs::create_dir(project.join("content/new-level-one/new-level-two"))
+        .expect("create second recovered parent");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    fs::write(
+        project.join("content/new-level-one/new-level-two/recovered.md"),
+        "# Nested recovery\n",
+    )
+    .expect("create nested recovered page");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (_, recovered_body) = request(address, "/docs/", "GET");
+    assert!(String::from_utf8_lossy(&recovered_body).contains("Observatory Catalog"));
     let generation_dir = output_root.join(".akibiyori-preview-state/generations");
     let owned_generations = fs::read_dir(&generation_dir)
         .expect("read preview generations")
@@ -269,11 +545,426 @@ fn real_server_serves_prefixed_site_and_recovers_after_invalid_edit() {
         "retained generations remain bounded: {owned_generations}"
     );
 
-    control.cancel();
-    service
-        .join()
-        .expect("service thread did not panic")
-        .expect("service stopped cleanly");
+    service.stop().expect("service stopped cleanly");
+}
+
+#[test]
+fn real_theme_contract_atomic_config_and_asset_inputs_rebuild_over_http() {
+    let temp = TempDir::new().expect("preview fixture root");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let theme_dir = project.join("themes/live-theme");
+    fs::create_dir_all(&theme_dir).expect("create live theme input directory");
+    fs::write(
+        theme_dir.join("theme.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "id": "live-theme",
+            "extends": "fumadocs",
+            "stylesheet": "overrides.css",
+            "assets": [{"source": "mark.txt", "target": "images/mark.txt"}],
+            "font_faces": [{
+                "id": "live-heading",
+                "source": "heading.ttf",
+                "weight": [400, 400],
+                "style": "normal"
+            }],
+            "defaults": {"fonts": {
+                "heading": {"face": "live-heading", "families": ["Arial"], "generic": "serif"}
+            }},
+            "variants": [
+                {"id": "live-night", "label": "Live Night", "scheme": "dark", "colors": {}},
+                {"id": "live-day", "label": "Live Day", "scheme": "light", "colors": {}}
+            ]
+        }))
+        .expect("encode live theme manifest"),
+    )
+    .expect("write live theme manifest");
+    fs::write(
+        theme_dir.join("overrides.css"),
+        "/* original theme css */\n",
+    )
+    .expect("write custom theme stylesheet");
+    fs::write(theme_dir.join("mark.txt"), b"theme attachment").expect("write theme asset");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("theme/profiles/pacific/fonts/red-hat-display.ttf"),
+        theme_dir.join("heading.ttf"),
+    )
+    .expect("copy real bundled font into the theme fixture");
+    let alternate_dir = project.join("themes/alternate-theme");
+    fs::create_dir(&alternate_dir).expect("create second catalog theme directory");
+    let alternate_manifest = alternate_dir.join("theme.json");
+    fs::write(
+        &alternate_manifest,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "id": "alternate-theme",
+            "extends": "fumadocs",
+            "variants": [
+                {"id": "alternate-night", "label": "Alternate Night", "scheme": "dark", "colors": {}},
+                {"id": "alternate-day", "label": "Alternate Day", "scheme": "light", "colors": {}}
+            ]
+        }))
+        .expect("encode alternate theme manifest"),
+    )
+    .expect("write alternate theme manifest");
+    let config = project.join("config.json");
+    let mut config_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config).expect("read initial config"))
+            .expect("parse initial config");
+    config_value["theme"] = serde_json::json!({
+        "catalog": [
+            {"builtin": "fumadocs"},
+            {"file": "themes/live-theme/theme.json"},
+            {"file": "themes/alternate-theme/theme.json"}
+        ],
+        "deploy": {"dark": "live-night", "light": "live-day"}
+    });
+    let brand = project.join("content/brand.png");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/fumadocs-reference/assets/leaves-x64.png"),
+        &brand,
+    )
+    .expect("copy real repository icon fixture");
+    config_value["brand_icon"] = serde_json::Value::String("content/brand.png".to_owned());
+    fs::write(
+        &config,
+        serde_json::to_vec_pretty(&config_value).expect("encode configured theme"),
+    )
+    .expect("select live theme and icon inputs");
+    let assets = temp.path().join("author-assets");
+    fs::create_dir(&assets).expect("create caller-cwd asset tree");
+    fs::write(assets.join("attachment.csv"), "station,value\nA,17\n").expect("write caller asset");
+    fs::write(
+        assets.join("mark.svg"),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"><path d=\"M0 0h1v1H0z\"/></svg>",
+    )
+    .expect("write caller SVG asset");
+    fs::create_dir(assets.join("nested")).expect("create nested asset directory");
+    fs::write(assets.join("nested/data.csv"), "station,value\nB,23\n").expect("write nested asset");
+
+    let mut build = BuildOptions::new(&config, temp.path().join("preview"));
+    build.base_path = "/docs".into();
+    let options = ServeOptions::new(build)
+        .with_assets(assets.clone())
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, event_rx) = RunningPreview::start(options);
+    let ready = match event_rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "preview did not reach Ready ({error}); service result: {:?}",
+            service.stop()
+        ),
+    };
+    let (address, mut site_root) = match ready {
+        PreviewEvent::Ready {
+            address, site_root, ..
+        } => (address, site_root),
+        other => panic!("expected Ready, got {other:?}"),
+    };
+
+    assert_mime(address, "/docs/themes/live-theme/styles.css", "text/css");
+    assert_mime(
+        address,
+        "/docs/themes/live-theme/images/mark.txt",
+        "text/plain",
+    );
+    assert_mime(address, "/docs/assets/mark.svg", "image/svg+xml");
+    assert_mime(
+        address,
+        "/docs/themes/live-theme/fonts/live-heading-normal-400-400.ttf",
+        "font/ttf",
+    );
+    assert_mime(address, "/docs/icons/brand.png", "image/png");
+    assert_mime(address, "/docs/assets/attachment.csv", "text/csv");
+    assert_mime(address, "/docs/assets/nested/data.csv", "text/csv");
+    let javascript = find_file_with_extension(&site_root, "js").expect("Pagefind JS bundle");
+    let javascript_path = javascript.strip_prefix(&site_root).expect("JS site path");
+    assert_mime(
+        address,
+        &format!("/docs/{}", javascript_path.to_string_lossy()),
+        "javascript",
+    );
+    let pagefind_wasm = find_file_named_with_prefix(&site_root, "wasm.", ".pagefind")
+        .expect("real Pagefind wasm.*.pagefind bundle");
+    let wasm_bytes = fs::read(&pagefind_wasm).expect("read actual Pagefind compressed WASM");
+    let wasm_path = pagefind_wasm
+        .strip_prefix(&site_root)
+        .expect("Pagefind WASM site path");
+    let (wasm_headers, served_wasm) = request(
+        address,
+        &format!("/docs/{}", wasm_path.to_string_lossy()),
+        "GET",
+    );
+    assert!(wasm_headers.starts_with("HTTP/1.1 200"), "{wasm_headers}");
+    assert_eq!(
+        served_wasm, wasm_bytes,
+        "Pagefind binary bytes are unchanged"
+    );
+    assert!(
+        wasm_headers
+            .lines()
+            .all(|line| !line.to_ascii_lowercase().starts_with("content-encoding:")),
+        "the .pagefind payload has no incorrect gzip Content-Encoding: {wasm_headers}"
+    );
+    assert!(
+        wasm_headers
+            .to_ascii_lowercase()
+            .contains("content-type: application/octet-stream"),
+        "binary Pagefind payload has safe generic MIME: {wasm_headers}"
+    );
+    fs::write(
+        theme_dir.join("overrides.css"),
+        "/* updated live theme stylesheet */\n",
+    )
+    .expect("edit declared stylesheet after Ready");
+    let rebuilt = wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    if let PreviewEvent::Rebuilt { site_root: current } = rebuilt {
+        site_root = current;
+    }
+    let (_, css) = request(address, "/docs/themes/live-theme/styles.css", "GET");
+    assert!(String::from_utf8_lossy(&css).contains("updated live theme stylesheet"));
+
+    let mut alternate_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&alternate_manifest).expect("read alternate theme"))
+            .expect("parse alternate theme");
+    alternate_value["variants"][0]["label"] =
+        serde_json::Value::String("Alternate Night Edited".into());
+    fs::write(
+        &alternate_manifest,
+        serde_json::to_vec_pretty(&alternate_value).expect("encode changed alternate theme"),
+    )
+    .expect("edit second catalog manifest after Ready");
+    let rebuilt = wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    if let PreviewEvent::Rebuilt { site_root: current } = rebuilt {
+        site_root = current;
+    }
+
+    let contract = project.join("contracts/catalog.json");
+    let mut contract_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&contract).expect("read contract"))
+            .expect("parse contract");
+    contract_value["paths"]["/observations/{observation_id}"]["get"]["summary"] =
+        serde_json::Value::String("Changed Observation Summary".into());
+    fs::write(
+        &contract,
+        serde_json::to_vec_pretty(&contract_value).expect("encode changed contract"),
+    )
+    .expect("edit contract after Ready");
+    let rebuilt = wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    if let PreviewEvent::Rebuilt { site_root: current } = rebuilt {
+        site_root = current;
+    }
+    let contract_page = find_file_containing(&site_root, b"Changed Observation Summary")
+        .expect("generated operation page contains updated OpenAPI summary");
+    let contract_path = contract_page
+        .strip_prefix(&site_root)
+        .expect("contract page site path");
+    let (_, reference) = request(
+        address,
+        &format!("/docs/{}", contract_path.to_string_lossy()),
+        "GET",
+    );
+    assert!(String::from_utf8_lossy(&reference).contains("Changed Observation Summary"));
+
+    let original_config = fs::read(&config).expect("read config before atomic replacement");
+    let mut atomic_config: serde_json::Value =
+        serde_json::from_slice(&original_config).expect("parse config before atomic replacement");
+    atomic_config["title"] = serde_json::Value::String("Atomic Config Replacement".into());
+    let replacement = config.with_extension("json.next");
+    fs::write(
+        &replacement,
+        serde_json::to_vec_pretty(&atomic_config).expect("encode atomic replacement"),
+    )
+    .expect("write replacement config sibling");
+    fs::rename(&replacement, &config).expect("atomically replace config file");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (_, home) = request(address, "/docs/", "GET");
+    assert!(String::from_utf8_lossy(&home).contains("Atomic Config Replacement"));
+
+    fs::remove_dir_all(assets.join("nested")).expect("remove nested selected asset directory");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (removed_headers, _) = request(address, "/docs/assets/nested/data.csv", "GET");
+    assert!(
+        removed_headers.starts_with("HTTP/1.1 404"),
+        "{removed_headers}"
+    );
+    fs::create_dir(assets.join("nested")).expect("recreate nested selected asset directory");
+    fs::write(assets.join("nested/data.csv"), "station,value\nB,24\n")
+        .expect("restore nested asset with new bytes");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (_, recovered_asset) = request(address, "/docs/assets/nested/data.csv", "GET");
+    assert_eq!(recovered_asset, b"station,value\nB,24\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside_asset = temp.path().join("outside-asset.csv");
+        fs::write(&outside_asset, "secret,not-copied\n").expect("write outside asset sentinel");
+        let invalid_link = assets.join("nested/escape.csv");
+        symlink(&outside_asset, &invalid_link).expect("insert forbidden asset symlink");
+        let link_failure = wait_event(&event_rx, |event| {
+            matches!(event, PreviewEvent::BuildFailed { .. })
+        });
+        assert!(matches!(link_failure, PreviewEvent::BuildFailed { .. }));
+        let (link_headers, _) = request(address, "/docs/assets/nested/escape.csv", "GET");
+        assert!(link_headers.starts_with("HTTP/1.1 404"), "{link_headers}");
+        assert_eq!(
+            fs::read(&outside_asset).expect("outside asset sentinel remains unchanged"),
+            b"secret,not-copied\n"
+        );
+        fs::remove_file(invalid_link).expect("remove forbidden asset symlink");
+        wait_event(&event_rx, |event| {
+            matches!(event, PreviewEvent::Rebuilt { .. })
+        });
+    }
+
+    let old_font = fs::read(theme_dir.join("heading.ttf")).expect("read live font");
+    fs::remove_file(theme_dir.join("heading.ttf")).expect("remove declared font input");
+    let font_failure = wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    assert!(matches!(font_failure, PreviewEvent::BuildFailed { .. }));
+    assert_mime(
+        address,
+        "/docs/themes/live-theme/fonts/live-heading-normal-400-400.ttf",
+        "font/ttf",
+    );
+    fs::write(theme_dir.join("heading.ttf"), old_font).expect("restore declared font input");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let old_icon = fs::read(&brand).expect("read authored brand icon");
+    fs::remove_file(&brand).expect("remove declared brand icon input");
+    let icon_failure = wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    assert!(matches!(icon_failure, PreviewEvent::BuildFailed { .. }));
+    assert_mime(address, "/docs/icons/brand.png", "image/png");
+    fs::write(&brand, old_icon).expect("restore declared brand icon");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    service.stop().expect("service stopped cleanly");
+}
+
+#[cfg(unix)]
+#[test]
+fn external_markdown_referent_and_config_symlink_lexical_parent_are_observed() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().expect("preview fixture root");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let external = temp.path().join("external-notes.md");
+    fs::write(&external, "# External version one\n").expect("write external Markdown");
+    symlink(&external, project.join("content/external.md"))
+        .expect("link project Markdown to external referent");
+    let external_contract = temp.path().join("external-contract.json");
+    let contract_path = project.join("contracts/catalog.json");
+    fs::copy(&contract_path, &external_contract).expect("copy contract to outside input root");
+    fs::remove_file(&contract_path).expect("replace in-project contract with a symlink");
+    symlink(&external_contract, &contract_path).expect("link contract to outside referent");
+    let config = project.join("config.json");
+    let mut config_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config).expect("read project config"))
+            .expect("parse project config");
+    config_value["pages"][0]["source"] = serde_json::Value::String("content/external.md".into());
+    fs::write(
+        &config,
+        serde_json::to_vec_pretty(&config_value).expect("encode config"),
+    )
+    .expect("point authored page at external referent");
+
+    let lexical_a = temp.path().join("caller-a");
+    let lexical_b = temp.path().join("caller-b");
+    fs::create_dir(&lexical_a).expect("create first lexical config parent");
+    fs::create_dir(&lexical_b).expect("create second lexical config parent");
+    symlink(&config, lexical_a.join("config.json")).expect("symlink first config path");
+    symlink(&config, lexical_b.join("config.json")).expect("symlink second config path");
+    symlink(project.join("content"), lexical_a.join("content"))
+        .expect("link first lexical content root");
+    symlink(project.join("contracts"), lexical_a.join("contracts"))
+        .expect("link first lexical contract root");
+    symlink(project.join("content"), lexical_b.join("content"))
+        .expect("link second lexical content root");
+    symlink(project.join("contracts"), lexical_b.join("contracts"))
+        .expect("link second lexical contract root");
+
+    let output = temp.path().join("preview");
+    let options = ServeOptions::new(BuildOptions::new(lexical_a.join("config.json"), &output))
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, event_rx) = RunningPreview::start(options);
+    let ready = match event_rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "preview did not reach Ready ({error}); service result: {:?}",
+            service.stop()
+        ),
+    };
+    let address = match ready {
+        PreviewEvent::Ready { address, .. } => address,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    let (_, initial) = request(address, "/", "GET");
+    assert!(String::from_utf8_lossy(&initial).contains("External version one"));
+    fs::write(&external, "# External version two\n")
+        .expect("edit outside Markdown referent after Ready");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (_, updated) = request(address, "/", "GET");
+    assert!(String::from_utf8_lossy(&updated).contains("External version two"));
+    let mut contract_value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&external_contract).expect("read external contract"))
+            .expect("parse external contract");
+    contract_value["paths"]["/observations/{observation_id}"]["get"]["summary"] =
+        serde_json::Value::String("External Contract Edit".into());
+    fs::write(
+        &external_contract,
+        serde_json::to_vec_pretty(&contract_value).expect("encode external contract"),
+    )
+    .expect("edit outside contract referent");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (_, operation) = request(address, "/reference/read-observation/", "GET");
+    assert!(String::from_utf8_lossy(&operation).contains("External Contract Edit"));
+    service.stop().expect("first lexical service stops cleanly");
+
+    let second = ServeOptions::new(BuildOptions::new(lexical_b.join("config.json"), &output))
+        .without_watch();
+    let events = std::cell::Cell::new(0);
+    let error = serve(&second, &PreviewControl::default(), |_| {
+        events.set(events.get() + 1)
+    })
+    .expect_err("same config symlink target with a different lexical parent is a different owner");
+    assert!(
+        error
+            .to_string()
+            .contains("different config input root or base path")
+    );
+    assert_eq!(events.get(), 0, "lexical owner refusal emits no events");
 }
 
 #[test]
@@ -302,22 +993,546 @@ fn initial_failure_returns_without_events_and_releases_preview_lease() {
     let valid = ServeOptions::new(BuildOptions::new(&config, &output))
         .without_watch()
         .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-    let stopped = PreviewControl::default();
-    let worker_control = stopped.clone();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let worker = thread::spawn(move || {
-        serve(&valid, &worker_control, |event| {
-            if matches!(event, PreviewEvent::Ready { .. }) {
-                let _ = ready_tx.send(());
-            }
-        })
+    let (worker, ready_rx) = RunningPreview::start(valid);
+    let site_root = loop {
+        match ready_rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(PreviewEvent::Ready { site_root, .. }) => break site_root,
+            Ok(_) => continue,
+            Err(error) => panic!(
+                "valid retry did not reach Ready ({error}); service result: {:?}",
+                worker.stop()
+            ),
+        }
+    };
+    worker.stop().expect("valid retry acquires released lease");
+
+    let retained_index = site_root.join("index.html");
+    let previous_bytes = fs::read(&retained_index).expect("read last successful site");
+    let mut mismatched_build = BuildOptions::new(&config, &output);
+    mismatched_build.base_path = "/different-preview".into();
+    let mismatched = ServeOptions::new(mismatched_build).without_watch();
+    let mismatch_events = std::cell::Cell::new(0);
+    let mismatch_error = serve(&mismatched, &PreviewControl::default(), |_| {
+        mismatch_events.set(mismatch_events.get() + 1)
+    })
+    .expect_err("a different base path cannot reuse the managed output");
+    assert!(
+        mismatch_error
+            .to_string()
+            .contains("different config input root or base path")
+    );
+    assert_eq!(mismatch_events.get(), 0, "owner refusal emits no events");
+
+    fs::write(&config, b"not valid JSON").expect("make restart config invalid");
+    let invalid = ServeOptions::new(BuildOptions::new(&config, &output))
+        .without_watch()
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let no_events = std::cell::Cell::new(0);
+    let error = serve(&invalid, &PreviewControl::default(), |_| {
+        no_events.set(no_events.get() + 1)
+    })
+    .expect_err("invalid restart fails before Ready");
+    assert!(error.to_string().contains("config"));
+    assert_eq!(no_events.get(), 0, "failed restart emits no events");
+    assert_eq!(
+        fs::read(&retained_index).expect("last successful tree survives failed restart"),
+        previous_bytes
+    );
+}
+
+#[test]
+fn occupied_preview_port_returns_without_events_and_releases_output_lease() {
+    let temp = TempDir::new().expect("preview fixture root");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let occupied = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .expect("reserve actual loopback port");
+    let address = occupied.local_addr().expect("read occupied address");
+    let output = temp.path().join("preview");
+    let options = ServeOptions::new(BuildOptions::new(project.join("config.json"), &output))
+        .without_watch()
+        .with_address(address);
+    let events = std::cell::Cell::new(0);
+    let error = serve(&options, &PreviewControl::default(), |_| {
+        events.set(events.get() + 1)
+    })
+    .expect_err("occupied listener port fails");
+    assert!(error.to_string().contains("failed to bind preview address"));
+    assert_eq!(events.get(), 0, "bind failure emits no Ready event");
+    drop(occupied);
+
+    let retry = ServeOptions::new(BuildOptions::new(project.join("config.json"), &output))
+        .without_watch()
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, service_events) = RunningPreview::start(retry);
+    let ready = match service_events.recv_timeout(Duration::from_secs(60)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "port-conflict retry did not reach Ready ({error}); service result: {:?}",
+            service.stop()
+        ),
+    };
+    assert!(matches!(ready, PreviewEvent::Ready { .. }));
+    service
+        .stop()
+        .expect("retry acquires released preview lease");
+}
+
+#[test]
+fn immediate_ready_edit_and_missing_asset_root_recover_from_real_inputs() {
+    let temp = TempDir::new().expect("preview fixture root");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let assets = temp.path().join("author-assets");
+    fs::create_dir(&assets).expect("create authored asset root");
+    fs::write(assets.join("first.txt"), "first asset").expect("write initial asset");
+
+    let config = project.join("config.json");
+    let page = project.join("content/index.md");
+    let options = ServeOptions::new(BuildOptions::new(&config, temp.path().join("preview")))
+        .with_assets(assets.clone())
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (worker, event_rx) = RunningPreview::start(options.clone());
+
+    let ready = match event_rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "preview did not reach Ready ({error}); service result: {:?}",
+            worker.stop()
+        ),
+    };
+    assert!(matches!(ready, PreviewEvent::Ready { .. }), "{ready:?}");
+    let address = match ready {
+        PreviewEvent::Ready { address, .. } => address,
+        _ => unreachable!(),
+    };
+    let duplicate_events = std::cell::Cell::new(0);
+    let duplicate = serve(&options, &PreviewControl::default(), |_| {
+        duplicate_events.set(duplicate_events.get() + 1)
+    })
+    .expect_err("an active output lease cannot be acquired twice");
+    assert!(duplicate.to_string().contains("already in use"));
+    assert_eq!(duplicate_events.get(), 0, "lease refusal emits no events");
+
+    // Mutate immediately after Ready: the event must already mean the watcher
+    // graph and real HTTP route are live, rather than requiring a settling delay.
+    fs::write(&page, "# Immediate Ready edit\n\nA fresh observation.\n")
+        .expect("edit page immediately after Ready");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
     });
-    ready_rx
-        .recv_timeout(Duration::from_secs(60))
-        .expect("valid retry reaches Ready");
-    stopped.cancel();
+    let (_, body) = request(address, "/", "GET");
+    assert!(String::from_utf8_lossy(&body).contains("Immediate Ready edit"));
+
+    fs::remove_dir_all(&assets).expect("remove selected asset root");
+    let failure = wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    assert!(matches!(failure, PreviewEvent::BuildFailed { .. }));
+    let (_, body) = request(address, "/", "GET");
+    assert!(String::from_utf8_lossy(&body).contains("Immediate Ready edit"));
+
+    fs::create_dir(&assets).expect("restore selected asset root");
+    fs::write(assets.join("second.txt"), "recovered asset").expect("write restored asset");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (_, body) = request(address, "/assets/second.txt", "GET");
+    assert_eq!(body, b"recovered asset");
+
+    worker.stop().expect("service stopped cleanly");
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_state_symlink_refusal_preserves_external_sentinels() {
+    let temp = TempDir::new().expect("preview fixture root");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let output = temp.path().join("preview");
+    let outside = temp.path().join("outside-state");
+    fs::create_dir(&output).expect("create output root");
+    fs::create_dir(&outside).expect("create external sentinel directory");
+    let sentinel = outside.join("sentinel");
+    fs::write(&sentinel, b"preserve outside bytes").expect("write sentinel");
+    std::os::unix::fs::symlink(&outside, output.join(".akibiyori-preview-state"))
+        .expect("make preview state a symlink");
+
+    let options =
+        ServeOptions::new(BuildOptions::new(project.join("config.json"), &output)).without_watch();
+    let error = serve(&options, &PreviewControl::default(), |_| {})
+        .expect_err("state symlink must be refused before mutation");
+    assert!(
+        error.to_string().contains("real directory"),
+        "unexpected state refusal: {error}"
+    );
+    assert_eq!(
+        fs::read(&sentinel).expect("read external sentinel"),
+        b"preserve outside bytes"
+    );
+    assert_eq!(
+        fs::read_dir(&outside)
+            .expect("enumerate outside state")
+            .count(),
+        1,
+        "refusal creates no external files"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_control_symlinks_and_unmarked_state_are_refused_without_external_mutation() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().expect("preview fixture root");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    for control in ["owner.json", "preview.lock", "heads.json", "generations"] {
+        let output = temp.path().join(format!("preview-{control}"));
+        let state = output.join(".akibiyori-preview-state");
+        fs::create_dir_all(&state).expect("create preview control directory");
+        let external = temp.path().join(format!("outside-{control}"));
+        fs::create_dir(&external).expect("create external sentinel directory");
+        let sentinel = external.join("sentinel");
+        fs::write(&sentinel, b"control target stays untouched").expect("write sentinel");
+        let target = if control == "generations" {
+            external.clone()
+        } else {
+            sentinel.clone()
+        };
+        symlink(target, state.join(control)).expect("symlink managed control entry");
+        let options = ServeOptions::new(BuildOptions::new(project.join("config.json"), &output))
+            .without_watch();
+        let error = serve(&options, &PreviewControl::default(), |_| {})
+            .expect_err("preview must refuse a symlinked control path");
+        assert!(
+            error.to_string().contains("symlink") || error.to_string().contains("real"),
+            "{control}: {error}"
+        );
+        assert_eq!(
+            fs::read(&sentinel).expect("read outside sentinel"),
+            b"control target stays untouched"
+        );
+        assert_eq!(
+            fs::read_dir(&external)
+                .expect("enumerate outside target")
+                .count(),
+            1,
+            "refusal created no external files for {control}"
+        );
+    }
+
+    let dangling_output = temp.path().join("preview-dangling-owner");
+    let dangling_state = dangling_output.join(".akibiyori-preview-state");
+    fs::create_dir_all(&dangling_state).expect("create dangling owner state");
+    symlink(
+        temp.path().join("absent-owner-target"),
+        dangling_state.join("owner.json"),
+    )
+    .expect("create dangling control symlink");
+    let dangling = ServeOptions::new(BuildOptions::new(
+        project.join("config.json"),
+        &dangling_output,
+    ))
+    .without_watch();
+    assert!(
+        serve(&dangling, &PreviewControl::default(), |_| {}).is_err(),
+        "dangling controls are refused"
+    );
+    assert!(
+        !temp.path().join("absent-owner-target").exists(),
+        "dangling link target was not created"
+    );
+
+    let unmarked_output = temp.path().join("preview-unmarked");
+    let unmarked_state = unmarked_output.join(".akibiyori-preview-state");
+    fs::create_dir_all(&unmarked_state).expect("create unmarked preview state");
+    let marker = unmarked_state.join("unrecognized-data");
+    fs::write(&marker, b"preserve unowned data").expect("write unowned state sentinel");
+    let unmarked = ServeOptions::new(BuildOptions::new(
+        project.join("config.json"),
+        &unmarked_output,
+    ))
+    .without_watch();
+    assert!(
+        serve(&unmarked, &PreviewControl::default(), |_| {}).is_err(),
+        "nonempty unmarked state is refused"
+    );
+    assert_eq!(
+        fs::read(&marker).expect("unowned state remains"),
+        b"preserve unowned data"
+    );
+}
+
+#[test]
+fn callback_panic_unwinds_after_releasing_http_worker_and_output_lease() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let temp = TempDir::new().expect("preview fixture root");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let output = temp.path().join("preview");
+    let options = ServeOptions::new(BuildOptions::new(project.join("config.json"), &output))
+        .without_watch()
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let control = PreviewControl::default();
+    let panic_result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = serve(&options, &control, |event| {
+            if matches!(event, PreviewEvent::Ready { .. }) {
+                panic!("intentional observer panic for cleanup oracle");
+            }
+        });
+    }));
+    assert!(
+        panic_result.is_err(),
+        "observer panic propagates to the caller"
+    );
+
+    let (worker, event_rx) = RunningPreview::start(options);
+    let ready = match event_rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "retry after callback panic did not reach Ready ({error}); service result: {:?}",
+            worker.stop()
+        ),
+    };
+    assert!(matches!(ready, PreviewEvent::Ready { .. }));
     worker
-        .join()
-        .expect("service thread did not panic")
-        .expect("valid retry acquires released lease");
+        .stop()
+        .expect("retry acquires the released output lease");
+}
+
+#[test]
+fn continuous_untracked_project_events_do_not_starve_authored_edits_or_cancel() {
+    let temp = TempDir::new().expect("preview fixture root");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let page = project.join("content/index.md");
+    let options = ServeOptions::new(BuildOptions::new(
+        project.join("config.json"),
+        temp.path().join("preview"),
+    ))
+    .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, event_rx) = RunningPreview::start(options);
+    let ready = match event_rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "preview did not reach Ready ({error}); service result: {:?}",
+            service.stop()
+        ),
+    };
+    assert!(matches!(ready, PreviewEvent::Ready { .. }));
+
+    let noise = NoiseWriter::start(project.clone());
+    thread::sleep(Duration::from_millis(50));
+    fs::write(&page, "# Edit during noisy events\n")
+        .expect("write authored edit while unrelated events continue");
+    wait_event(&event_rx, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    service.control.cancel();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !service
+        .worker
+        .as_ref()
+        .expect("service worker is present")
+        .is_finished()
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        service
+            .worker
+            .as_ref()
+            .expect("service worker is present")
+            .is_finished(),
+        "cancellation completes while unrelated events continue"
+    );
+    noise.stop();
+    service
+        .stop()
+        .expect("service cancels under continuous events");
+}
+
+#[test]
+fn same_length_same_mtime_ready_callback_edit_is_published() {
+    use std::fs::File;
+
+    let temp = TempDir::new().expect("preview fixture root");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let page = project.join("content/index.md");
+    let before = fs::read(&page).expect("read initial page bytes");
+    let original_mtime = fs::metadata(&page)
+        .expect("read initial metadata")
+        .modified()
+        .expect("read original mtime");
+    let replacement = vec![b'X'; before.len()];
+    let config = project.join("config.json");
+    let options = ServeOptions::new(BuildOptions::new(&config, temp.path().join("preview")))
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let callback_page = page.clone();
+    let callback_replacement = replacement.clone();
+    let (service, service_events) = RunningPreview::start_with(options, move |event| {
+        if matches!(event, PreviewEvent::Ready { .. }) {
+            fs::write(&callback_page, &callback_replacement)
+                .expect("change input from the Ready callback");
+            File::options()
+                .write(true)
+                .open(&callback_page)
+                .expect("open changed page")
+                .set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+                .expect("restore page mtime before callback returns");
+        }
+    });
+    let ready = match service_events.recv_timeout(Duration::from_secs(60)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "preview did not reach Ready ({error}); service result: {:?}",
+            service.stop()
+        ),
+    };
+    let address = match ready {
+        PreviewEvent::Ready { address, .. } => address,
+        _ => unreachable!(),
+    };
+    wait_event(&service_events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (_, body) = request(address, "/", "GET");
+    assert!(
+        String::from_utf8_lossy(&body).contains("XXXXXXXXXXXXXXXX"),
+        "published body contains same-stamp edit"
+    );
+    service.stop().expect("service stops cleanly");
+}
+
+#[test]
+fn pinned_retired_generation_survives_stalled_peer_and_cancel_joins_after_peer_close() {
+    use std::fs::File;
+
+    const LARGE_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
+    let temp = TempDir::new().expect("preview fixture root");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let assets = temp.path().join("author-assets");
+    fs::create_dir(&assets).expect("create asset tree");
+    File::create(assets.join("large.bin"))
+        .expect("create large response")
+        .set_len(LARGE_RESPONSE_BYTES)
+        .expect("size large response");
+    let page = project.join("content/index.md");
+    let options = ServeOptions::new(BuildOptions::new(
+        project.join("config.json"),
+        temp.path().join("preview"),
+    ))
+    .with_assets(assets)
+    .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, events) = RunningPreview::start(options.clone());
+    let ready = match events.recv_timeout(Duration::from_secs(90)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "preview did not reach Ready ({error}); service result: {:?}",
+            service.stop()
+        ),
+    };
+    let (address, initial_root) = match ready {
+        PreviewEvent::Ready {
+            address, site_root, ..
+        } => (address, site_root),
+        _ => unreachable!(),
+    };
+
+    let stalled = open_stalled_response(address, "/assets/large.bin");
+    fs::write(&page, "# First replacement while response is pinned\n")
+        .expect("edit input during stalled response");
+    wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    fs::write(&page, "# Second replacement while response is pinned\n")
+        .expect("edit input again during stalled response");
+    wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    assert!(
+        initial_root.is_dir(),
+        "request-pinned retired generation survives beyond current and previous heads"
+    );
+
+    drop(stalled);
+    fs::write(&page, "# Final replacement after peer closes\n")
+        .expect("edit input after releasing stalled response");
+    let latest = wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    assert!(matches!(latest, PreviewEvent::Rebuilt { .. }));
+    assert!(
+        !initial_root.exists(),
+        "released retired generation is pruned on the next publication"
+    );
+    let (_, latest_body) = request(address, "/", "GET");
+    assert!(String::from_utf8_lossy(&latest_body).contains("Final replacement"));
+
+    let cancel_peer = open_stalled_response(address, "/assets/large.bin");
+    service.control.cancel();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !service
+        .worker
+        .as_ref()
+        .expect("service worker is present")
+        .is_finished()
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !service
+            .worker
+            .as_ref()
+            .expect("service worker is present")
+            .is_finished(),
+        "shutdown waits for the active synchronous HTTP response"
+    );
+    drop(cancel_peer);
+    service
+        .stop()
+        .expect("service joins after the peer disconnects");
+
+    let (retry, retry_events) = RunningPreview::start(options);
+    let retried = match retry_events.recv_timeout(Duration::from_secs(90)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "service lease was not released after response completion ({error}); result: {:?}",
+            retry.stop()
+        ),
+    };
+    assert!(matches!(retried, PreviewEvent::Ready { .. }));
+    retry
+        .stop()
+        .expect("retry stops after proving lease release");
 }
