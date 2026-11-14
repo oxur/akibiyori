@@ -72,7 +72,13 @@ impl OutputSession {
         protected_inputs: &ProtectedInputPolicy,
     ) -> Result<Self, Error> {
         validate_base_path(&build.base_path)?;
-        let root = resolve_prospective(requested_root)?;
+        let requested_physical = resolve_prospective(requested_root)?;
+        let root = protected_inputs.output_root().to_path_buf();
+        if requested_physical != root {
+            return Err(Error::Invalid(
+                "preview output path changed physical location before ownership was opened".into(),
+            ));
+        }
         validate_boundaries(build, &root, assets, generation, protected_inputs)?;
 
         let root_existed = preflight_root(&root)?;
@@ -517,44 +523,11 @@ pub(crate) fn resolve_prospective(path: &Path) -> Result<PathBuf, Error> {
                 absolute.display()
             )));
         }
-        Ok(_) => {
-            return absolute
-                .canonicalize()
-                .map_err(|e| Error::read(&absolute, e));
-        }
+        Ok(_) => return crate::input::resolve_prospective(&absolute),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(Error::read(&absolute, error)),
     }
-    let mut ancestor = absolute.as_path();
-    let mut suffix = Vec::new();
-    loop {
-        match fs::symlink_metadata(ancestor) {
-            Ok(_) => break,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let name = ancestor.file_name().ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "cannot resolve prospective preview output {}",
-                        absolute.display()
-                    ))
-                })?;
-                suffix.push(name.to_os_string());
-                ancestor = ancestor.parent().ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "cannot resolve prospective preview output {}",
-                        absolute.display()
-                    ))
-                })?;
-            }
-            Err(error) => return Err(Error::read(ancestor, error)),
-        }
-    }
-    let mut physical = ancestor
-        .canonicalize()
-        .map_err(|e| Error::read(ancestor, e))?;
-    for part in suffix.into_iter().rev() {
-        physical.push(part);
-    }
-    Ok(physical)
+    crate::input::resolve_prospective(&absolute)
 }
 
 fn validate_boundaries(

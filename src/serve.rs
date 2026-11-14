@@ -136,7 +136,7 @@ where
     let watcher_error = Arc::new(Mutex::new(None::<Arc<notify::Error>>));
     let callback_cwd = std::env::current_dir()
         .map_err(|error| Error::Invalid(format!("failed to resolve current directory: {error}")))?;
-    let ignored_output = lexical_absolute(&options.build.output, &callback_cwd);
+    let ignored_output = protected_inputs.output_root().to_path_buf();
     let (mut watcher, mut declarations, mut registered_watches) = if options.watch {
         let callback_tx = event_tx.clone();
         let callback_overflow = dirty_overflow.clone();
@@ -382,7 +382,8 @@ where
         on_event,
     } = session;
     let mut last_good = initial_good;
-    let mut observed = declarations.observation.clone();
+    let mut retained_attempt = crate::input::InputDeclarations::default();
+    let mut observed = declarations.clone();
     let mut follow_up = FollowUpIntent::new(initial_follow_up);
     let mut next_reconcile = Instant::now() + Duration::from_millis(200);
     loop {
@@ -406,17 +407,18 @@ where
         let force_reconcile = dirty_overflow.swap(false, Ordering::AcqRel);
         let mut changed = follow_up.required(false);
         if options.watch && (force_reconcile || Instant::now() >= next_reconcile) {
-            let current = refresh_inputs(
+            let current = refresh_inputs_retaining(
                 &options.build,
                 options.assets.as_deref(),
                 &options.generation,
                 &last_good,
+                &retained_attempt,
                 protected_inputs,
             )?;
             if control.is_cancelled() {
                 break;
             }
-            changed = follow_up.required(current.observation != observed);
+            changed = follow_up.required(measurement_changed(&observed, &current));
             lifetime.update_watches(&current.watch_dirs)?;
             if control.is_cancelled() {
                 break;
@@ -435,17 +437,18 @@ where
             match event_rx.recv_timeout(timeout) {
                 Ok(WatchMessage::Error(error)) => {
                     if expected_watch_race(&error) {
-                        let current = refresh_inputs(
+                        let current = refresh_inputs_retaining(
                             &options.build,
                             options.assets.as_deref(),
                             &options.generation,
                             &last_good,
+                            &retained_attempt,
                             protected_inputs,
                         )?;
                         if control.is_cancelled() {
                             break;
                         }
-                        changed = follow_up.required(current.observation != observed);
+                        changed = follow_up.required(measurement_changed(&observed, &current));
                         lifetime.update_watches(&current.watch_dirs)?;
                         if control.is_cancelled() {
                             break;
@@ -462,17 +465,18 @@ where
                     if !event_is_relevant(&event, declarations) {
                         continue;
                     }
-                    let current = refresh_inputs(
+                    let current = refresh_inputs_retaining(
                         &options.build,
                         options.assets.as_deref(),
                         &options.generation,
                         &last_good,
+                        &retained_attempt,
                         protected_inputs,
                     )?;
                     if control.is_cancelled() {
                         break;
                     }
-                    changed = follow_up.required(current.observation != observed);
+                    changed = follow_up.required(measurement_changed(&observed, &current));
                     lifetime.update_watches(&current.watch_dirs)?;
                     if control.is_cancelled() {
                         break;
@@ -480,17 +484,18 @@ where
                     *declarations = current;
                 }
                 Ok(WatchMessage::Rescan) => {
-                    let current = refresh_inputs(
+                    let current = refresh_inputs_retaining(
                         &options.build,
                         options.assets.as_deref(),
                         &options.generation,
                         &last_good,
+                        &retained_attempt,
                         protected_inputs,
                     )?;
                     if control.is_cancelled() {
                         break;
                     }
-                    changed = follow_up.required(current.observation != observed);
+                    changed = follow_up.required(measurement_changed(&observed, &current));
                     lifetime.update_watches(&current.watch_dirs)?;
                     if control.is_cancelled() {
                         break;
@@ -515,17 +520,18 @@ where
         let debounce_deadline = Instant::now() + Duration::from_millis(200);
         while !control.is_cancelled() && Instant::now() < debounce_deadline {
             if options.watch && Instant::now() >= next_reconcile {
-                let current = refresh_inputs(
+                let current = refresh_inputs_retaining(
                     &options.build,
                     options.assets.as_deref(),
                     &options.generation,
                     &last_good,
+                    &retained_attempt,
                     protected_inputs,
                 )?;
                 if control.is_cancelled() {
                     break;
                 }
-                changed = follow_up.required(current.observation != observed);
+                changed = follow_up.required(measurement_changed(&observed, &current));
                 lifetime.update_watches(&current.watch_dirs)?;
                 if control.is_cancelled() {
                     break;
@@ -540,17 +546,18 @@ where
             match event_rx.recv_timeout(wait) {
                 Ok(WatchMessage::Error(error)) => {
                     if expected_watch_race(&error) {
-                        let current = refresh_inputs(
+                        let current = refresh_inputs_retaining(
                             &options.build,
                             options.assets.as_deref(),
                             &options.generation,
                             &last_good,
+                            &retained_attempt,
                             protected_inputs,
                         )?;
                         if control.is_cancelled() {
                             break;
                         }
-                        changed = follow_up.required(current.observation != observed);
+                        changed = follow_up.required(measurement_changed(&observed, &current));
                         lifetime.update_watches(&current.watch_dirs)?;
                         if control.is_cancelled() {
                             break;
@@ -564,17 +571,18 @@ where
                     }
                 }
                 Ok(WatchMessage::Event(event)) if event_is_relevant(&event, declarations) => {
-                    let current = refresh_inputs(
+                    let current = refresh_inputs_retaining(
                         &options.build,
                         options.assets.as_deref(),
                         &options.generation,
                         &last_good,
+                        &retained_attempt,
                         protected_inputs,
                     )?;
                     if control.is_cancelled() {
                         break;
                     }
-                    changed = follow_up.required(current.observation != observed);
+                    changed = follow_up.required(measurement_changed(&observed, &current));
                     lifetime.update_watches(&current.watch_dirs)?;
                     if control.is_cancelled() {
                         break;
@@ -582,17 +590,18 @@ where
                     *declarations = current;
                 }
                 Ok(WatchMessage::Rescan) => {
-                    let current = refresh_inputs(
+                    let current = refresh_inputs_retaining(
                         &options.build,
                         options.assets.as_deref(),
                         &options.generation,
                         &last_good,
+                        &retained_attempt,
                         protected_inputs,
                     )?;
                     if control.is_cancelled() {
                         break;
                     }
-                    changed = follow_up.required(current.observation != observed);
+                    changed = follow_up.required(measurement_changed(&observed, &current));
                     lifetime.update_watches(&current.watch_dirs)?;
                     if control.is_cancelled() {
                         break;
@@ -615,23 +624,25 @@ where
             continue;
         }
 
-        let attempt_graph = refresh_inputs(
+        let attempt_graph = refresh_inputs_retaining(
             &options.build,
             options.assets.as_deref(),
             &options.generation,
             &last_good,
+            &retained_attempt,
             protected_inputs,
         )?;
         if control.is_cancelled() {
             break;
         }
-        changed = follow_up.required(attempt_graph.observation != observed);
+        changed = follow_up.required(measurement_changed(&observed, &attempt_graph));
         if !changed {
             lifetime.update_watches(&attempt_graph.watch_dirs)?;
             *declarations = attempt_graph;
             continue;
         }
         follow_up.begin_attempt();
+        observed = attempt_graph.clone();
         lifetime.update_watches(&attempt_graph.watch_dirs)?;
         if control.is_cancelled() {
             break;
@@ -659,14 +670,17 @@ where
                 .prune(&pinned_generation_ids(generations))?;
             break;
         }
-        let after_build = refresh_inputs(
+        let build_scope = retained_attempt.union(&attempt_graph.latest);
+        let after_build = refresh_inputs_retaining(
             &options.build,
             options.assets.as_deref(),
             &options.generation,
             &last_good,
+            &build_scope,
             protected_inputs,
         )?;
-        let changed_during_build = attempt_graph.observation != after_build.observation;
+        let changed_during_build = measurement_changed(&attempt_graph, &after_build);
+        follow_up.adopt_measurement(&mut observed, after_build.clone());
         if control.is_cancelled() {
             lifetime
                 .output
@@ -705,8 +719,9 @@ where
                         .prune(&pinned_generation_ids(generations))?;
                     break;
                 }
+                follow_up.adopt_measurement(&mut observed, stabilized.clone());
                 last_good = attempt_graph.latest.clone();
-                observed = stabilized.observation.clone();
+                retained_attempt = after_build.latest.clone();
                 *declarations = stabilized;
                 lifetime
                     .output
@@ -751,14 +766,17 @@ where
                     .record_failure(&directory.id)?;
                 // Advance to the post-failure filesystem state so an unchanged
                 // invalid author input does not trigger repeated builds.
-                let latest = refresh_inputs(
+                let failure_scope = build_scope.union(&after_build.latest);
+                let latest = refresh_inputs_retaining(
                     &options.build,
                     options.assets.as_deref(),
                     &options.generation,
                     &last_good,
+                    &failure_scope,
                     protected_inputs,
                 )?;
-                observed = latest.observation.clone();
+                follow_up.adopt_measurement(&mut observed, latest.clone());
+                retained_attempt = failure_scope.union(&latest.latest);
                 *declarations = latest;
                 lifetime.update_watches(&declarations.watch_dirs)?;
                 if control.is_cancelled() {
@@ -802,6 +820,52 @@ impl FollowUpIntent {
     fn note_build_change(&mut self, changed_during_build: bool) {
         self.pending |= changed_during_build;
     }
+
+    /// Adopt one complete production measurement without losing a change that
+    /// appeared between the prior and current baseline. The pending bit remains
+    /// set until `begin_attempt` consumes it.
+    fn adopt_measurement(&mut self, previous: &mut InputGraph, current: InputGraph) {
+        self.pending |= measurement_changed(previous, &current);
+        *previous = current;
+    }
+}
+
+/// Compare observations only over the current effective projection. Removed
+/// declarations may retire after success; retained nodes, new declarations,
+/// discovery errors, and membership beneath a still-selected asset root remain
+/// visible to the comparison.
+fn measurement_changed(previous: &InputGraph, current: &InputGraph) -> bool {
+    if current
+        .files
+        .iter()
+        .any(|path| previous.observation.nodes.get(path) != current.observation.nodes.get(path))
+    {
+        return true;
+    }
+    if current
+        .discovery_errors
+        .iter()
+        .any(|(path, error)| previous.discovery_errors.get(path) != Some(error))
+    {
+        return true;
+    }
+    current
+        .asset_roots
+        .iter()
+        .filter(|root| previous.asset_roots.contains(root))
+        .any(|root| {
+            let previous_members = previous
+                .files
+                .iter()
+                .filter(|path| path.starts_with(root))
+                .collect::<BTreeSet<_>>();
+            let current_members = current
+                .files
+                .iter()
+                .filter(|path| path.starts_with(root))
+                .collect::<BTreeSet<_>>();
+            previous_members != current_members
+        })
 }
 
 struct ServiceLifetime {
@@ -912,6 +976,9 @@ fn build_generation_in(
     directory: &GenerationDirectory,
     protected_inputs: &ProtectedInputPolicy,
 ) -> Result<PublishedGeneration, Error> {
+    if let Some(assets) = &options.assets {
+        protected_inputs.check_asset_root(assets)?;
+    }
     let mut build = options.build.clone();
     build.output = directory.root.join("build");
     let generation = options
@@ -920,7 +987,11 @@ fn build_generation_in(
         .with_protected_inputs(protected_inputs.clone());
     let report = build_with_options(&build, &generation)?;
     if let Some(assets) = &options.assets {
-        copy_assets(assets, &report.served_dir, &options.build.output)?;
+        protected_inputs.check_asset_root(assets)?;
+        let bound_assets = protected_inputs
+            .assets_root()
+            .ok_or_else(|| Error::Invalid("preview assets authority is unavailable".into()))?;
+        copy_assets(bound_assets, &report.served_dir, &options.build.output)?;
     }
     let entry_route = generated_entry_route(&report.source_dir)?;
     let served_metadata = fs::symlink_metadata(&report.served_dir)
@@ -1408,8 +1479,26 @@ fn refresh_inputs(
     last_good: &crate::input::InputDeclarations,
     protected_inputs: &ProtectedInputPolicy,
 ) -> Result<InputGraph, Error> {
+    refresh_inputs_retaining(
+        build,
+        assets,
+        generation,
+        last_good,
+        &Default::default(),
+        protected_inputs,
+    )
+}
+
+fn refresh_inputs_retaining(
+    build: &BuildOptions,
+    assets: Option<&Path>,
+    generation: &GenerationOptions,
+    last_good: &crate::input::InputDeclarations,
+    retained: &crate::input::InputDeclarations,
+    protected_inputs: &ProtectedInputPolicy,
+) -> Result<InputGraph, Error> {
     let latest = discover_input_declarations(build, assets, generation, protected_inputs)?;
-    let scope = last_good.union(&latest);
+    let scope = last_good.union(retained).union(&latest);
     materialize_input_graph(build, protected_inputs, scope, latest)
 }
 
@@ -1527,24 +1616,80 @@ fn materialize_input_graph(
     }
     for root in &scope.asset_roots {
         graph.asset_roots.push(root.clone());
-        match fs::symlink_metadata(root) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                match output::validate_asset_output_boundary(&build.output, root) {
-                    Ok(()) => collect_asset_tree(&mut graph, root),
-                    Err(error) => {
-                        graph
-                            .discovery_errors
-                            .insert(root.clone(), error.to_string());
-                        add_trusted_parent_watch(&mut graph, root);
+        match protected_inputs.check_asset_root(root) {
+            Ok(()) => match fs::symlink_metadata(root) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    match output::validate_asset_output_boundary(&build.output, root) {
+                        Ok(()) => collect_asset_tree(&mut graph, root),
+                        Err(error) => {
+                            graph
+                                .discovery_errors
+                                .insert(root.clone(), error.to_string());
+                            add_trusted_parent_watch(&mut graph, root);
+                        }
                     }
                 }
+                _ => collect_asset_tree(&mut graph, root),
+            },
+            Err(error) => {
+                graph
+                    .discovery_errors
+                    .insert(root.clone(), error.to_string());
+                add_opaque_asset_root(
+                    &mut graph,
+                    root,
+                    protected_inputs.assets_root().unwrap_or(root),
+                );
             }
-            _ => collect_asset_tree(&mut graph, root),
         }
     }
     graph.observation = observe_graph_with_no_follow(&graph.files, &graph.no_follow);
     graph.observation.discovery_errors = graph.discovery_errors.clone();
     Ok(graph)
+}
+
+/// A changed assets authority is observed only as an opaque lexical link/root.
+/// Its referent is neither traversed nor watched; the stable real lexical
+/// parent remains watched so restoring the original binding is recoverable.
+fn add_opaque_asset_root(graph: &mut InputGraph, root: &Path, bound: &Path) {
+    let mut prefix = PathBuf::new();
+    for component in root.components() {
+        prefix.push(component.as_os_str());
+        if let Ok(metadata) = fs::symlink_metadata(&prefix)
+            && metadata.file_type().is_symlink()
+        {
+            if prefix
+                .canonicalize()
+                .is_ok_and(|canonical| bound.starts_with(canonical))
+            {
+                continue;
+            }
+            graph.files.insert(prefix.clone());
+            graph.no_follow.insert(prefix.clone());
+            add_safe_lexical_parent_watch(graph, &prefix);
+            return;
+        }
+    }
+    graph.files.insert(root.to_path_buf());
+    add_safe_lexical_parent_watch(graph, root);
+}
+
+fn add_safe_lexical_parent_watch(graph: &mut InputGraph, path: &Path) {
+    let Some(mut candidate) = path.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    loop {
+        match fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                add_watch_directory(graph, &candidate);
+                return;
+            }
+            _ => {}
+        }
+        if !candidate.pop() {
+            return;
+        }
+    }
 }
 
 fn add_declared_path(graph: &mut InputGraph, path: &Path) -> Result<(), Error> {
@@ -2052,10 +2197,12 @@ fn absolute(path: &Path) -> Result<PathBuf, Error> {
 mod tests {
     use super::{
         FollowUpIntent, ProtectedInputPolicy, add_confined_declared_path, copy_assets, copy_tree,
-        discover_input_declarations, event_kind_is_relevant, observe_graph,
-        observe_graph_with_no_follow, output, public_url,
+        discover_input_declarations, event_kind_is_relevant, materialize_input_graph,
+        observe_graph, observe_graph_with_no_follow, output, public_url, refresh_inputs_retaining,
     };
     use crate::BuildOptions;
+    use crate::input::InputDeclarations;
+    use sha2::Digest;
     use std::collections::BTreeSet;
     use std::fs;
     use std::net::{IpAddr, SocketAddr};
@@ -2076,6 +2223,68 @@ mod tests {
         assert!(event_kind_is_relevant(&notify::EventKind::Create(
             notify::event::CreateKind::File
         )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prospective_output_keeps_os_parent_semantics_after_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("output spelling fixture");
+        let project = temp.path().join("project");
+        fs::create_dir_all(project.join("physical/subdir")).expect("create physical parent");
+        symlink(project.join("physical/subdir"), project.join("alias"))
+            .expect("alias nested directory");
+        let requested = project.join("alias/../preview");
+        let policy = ProtectedInputPolicy::new(requested, None)
+            .expect("resolve with OS symlink and parent semantics");
+        assert_eq!(
+            policy.output_root(),
+            project
+                .join("physical")
+                .canonicalize()
+                .unwrap()
+                .join("preview")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeted_assets_are_opaque_without_revoking_independent_config_role() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("asset authority fixture");
+        let project = temp.path().join("project");
+        let first = temp.path().join("A/subdir");
+        let second = temp.path().join("B/subdir");
+        fs::create_dir_all(&first).expect("create original asset directory");
+        fs::create_dir_all(&second).expect("create replacement directory");
+        let independent_config = second.join("config.json");
+        let asset_only = second.join("asset-only.csv");
+        fs::write(&independent_config, b"{}\n").expect("write independent config");
+        fs::write(&asset_only, b"private asset referent").expect("write target-only asset");
+        let alias = project.join("alias");
+        fs::create_dir_all(&project).expect("create project");
+        symlink(&temp.path().join("A"), &alias).expect("point alias at original assets");
+        let lexical_assets = alias.join("subdir");
+        let policy = ProtectedInputPolicy::new(project.join("preview"), Some(&lexical_assets))
+            .expect("capture original physical assets root");
+        fs::remove_file(&alias).expect("remove old alias");
+        symlink(temp.path().join("B"), &alias).expect("retarget alias");
+
+        let build = BuildOptions::new(project.join("config.json"), project.join("preview"));
+        let declarations = InputDeclarations {
+            allowed: BTreeSet::from([independent_config.clone()]),
+            asset_roots: BTreeSet::from([lexical_assets.clone()]),
+            ..InputDeclarations::default()
+        };
+        let graph = materialize_input_graph(&build, &policy, declarations.clone(), declarations)
+            .expect("materialize independently allowed config and rejected assets");
+        assert!(graph.files.contains(&independent_config));
+        assert!(!graph.files.contains(&asset_only));
+        assert!(graph.no_follow.contains(&alias), "{:?}", graph.no_follow);
+        assert!(graph.discovery_errors.contains_key(&lexical_assets));
+        assert_eq!(fs::read(&asset_only).unwrap(), b"private asset referent");
     }
 
     #[test]
@@ -2126,6 +2335,151 @@ mod tests {
         assert!(
             intent.required(current != during_attempt),
             "a later build-time edit queues another attempt"
+        );
+    }
+
+    #[test]
+    fn production_materializer_adoption_preserves_each_post_attempt_edit() {
+        for failed_attempt in [false, true] {
+            let temp = TempDir::new().expect("observation adoption fixture");
+            let project = temp.path().join("project");
+            fs::create_dir(&project).expect("create project root");
+            let page = project.join("page.md");
+            fs::write(&page, b"A").expect("write attempt input A");
+            let output_root = temp.path().join("preview");
+            let policy =
+                ProtectedInputPolicy::new(output_root.clone(), None).expect("bind output boundary");
+            let build = BuildOptions::new(project.join("config.json"), output_root);
+            let declarations = InputDeclarations {
+                allowed: BTreeSet::from([page.clone()]),
+                ..InputDeclarations::default()
+            };
+            let initial = materialize_input_graph(
+                &build,
+                &policy,
+                declarations.clone(),
+                declarations.clone(),
+            )
+            .expect("measure input A");
+            let mut previous = initial.clone();
+            let mut intent = FollowUpIntent::new(false);
+            intent.begin_attempt();
+
+            // The first after-attempt measurement still sees A.
+            let first_post_attempt = materialize_input_graph(
+                &build,
+                &policy,
+                declarations.clone(),
+                declarations.clone(),
+            )
+            .expect("measure unchanged A");
+            intent.adopt_measurement(&mut previous, first_post_attempt);
+            assert!(
+                !intent.required(false),
+                "unchanged initial post-attempt observation settles (failed={failed_attempt})"
+            );
+
+            // A later independent measurement sees B. Adoption must retain this
+            // intent even though the newly adopted baseline now equals B.
+            fs::write(&page, b"B").expect("edit input after first post-attempt measurement");
+            let later =
+                materialize_input_graph(&build, &policy, declarations.clone(), declarations)
+                    .expect("measure later input B");
+            intent.adopt_measurement(&mut previous, later);
+            assert_eq!(
+                previous.observation.nodes[&page].content_sha256,
+                Some(sha2::Sha256::digest(b"B").into()),
+                "the baseline advances to B (failed={failed_attempt})"
+            );
+            assert!(
+                intent.required(false),
+                "A→A→B remains pending after baseline adoption (failed={failed_attempt})"
+            );
+        }
+    }
+
+    #[test]
+    fn failure_scope_survives_current_only_refresh_and_retires_after_success() {
+        let temp = TempDir::new().expect("declaration retention fixture");
+        let project = temp.path().join("project");
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+            &project,
+        )
+        .expect("copy real author fixture");
+        let config_path = project.join("config.json");
+        let build = BuildOptions::new(&config_path, temp.path().join("preview"));
+        let policy = ProtectedInputPolicy::new(build.output.clone(), None).unwrap();
+        let generation = crate::GenerationOptions::default();
+        let last_good = discover_input_declarations(&build, None, &generation, &policy).unwrap();
+        let retained_page = project.join("content/failed-scope.md");
+        fs::write(&retained_page, "# Failed attempt page\n").unwrap();
+        let original_config = fs::read(&config_path).unwrap();
+        let mut changed: serde_json::Value = serde_json::from_slice(&original_config).unwrap();
+        changed["pages"][0]["source"] = serde_json::Value::String("content/failed-scope.md".into());
+        fs::write(&config_path, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+        let failed_latest =
+            discover_input_declarations(&build, None, &generation, &policy).unwrap();
+        assert!(failed_latest.allowed.contains(&retained_page));
+
+        // The current config is now invalid, so discovery no longer names the
+        // failed page. Its previous attempt ownership still belongs to failure
+        // observation and must remain measured on ordinary refreshes.
+        fs::write(&config_path, b"not-json").unwrap();
+        let failed = refresh_inputs_retaining(
+            &build,
+            None,
+            &generation,
+            &last_good,
+            &failed_latest,
+            &policy,
+        )
+        .unwrap();
+        assert!(failed.files.contains(&retained_page));
+        let unchanged = refresh_inputs_retaining(
+            &build,
+            None,
+            &generation,
+            &last_good,
+            &failed_latest,
+            &policy,
+        )
+        .unwrap();
+        assert!(!super::measurement_changed(&failed, &unchanged));
+
+        fs::write(&retained_page, "# Failed attempt page changed\n").unwrap();
+        let edited = refresh_inputs_retaining(
+            &build,
+            None,
+            &generation,
+            &last_good,
+            &failed_latest,
+            &policy,
+        )
+        .unwrap();
+        assert!(super::measurement_changed(&unchanged, &edited));
+
+        fs::write(&config_path, original_config).unwrap();
+        let recovered_latest =
+            discover_input_declarations(&build, None, &generation, &policy).unwrap();
+        let recovered =
+            materialize_input_graph(&build, &policy, recovered_latest.clone(), recovered_latest)
+                .unwrap();
+        assert!(!recovered.files.contains(&retained_page));
+        let mut follow_up = FollowUpIntent::new(true);
+        follow_up.begin_attempt();
+        let mut adopted = recovered.clone();
+        let stable = materialize_input_graph(
+            &build,
+            &policy,
+            recovered.scope.clone(),
+            recovered.latest.clone(),
+        )
+        .unwrap();
+        follow_up.adopt_measurement(&mut adopted, stable);
+        assert!(
+            !follow_up.required(false),
+            "success retires the previous failed scope"
         );
     }
 

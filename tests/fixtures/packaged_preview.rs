@@ -28,6 +28,12 @@ fn main() {
 
     let mut build = BuildOptions::new(config, output);
     build.base_path = base_path;
+    if let Some(cobalt) = std::env::var_os("AKIBIYORI_COBALT") {
+        build.cobalt = PathBuf::from(cobalt);
+    }
+    if let Some(pagefind) = std::env::var_os("AKIBIYORI_PAGEFIND") {
+        build.pagefind = PathBuf::from(pagefind);
+    }
     let options = ServeOptions::new(build).with_address(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         0,

@@ -64,9 +64,8 @@ impl ProtectedInputPolicy {
     #[cfg(feature = "live-preview")]
     pub(crate) fn new(output_root: PathBuf, assets: Option<&Path>) -> Result<Self, Error> {
         let output_root = resolve_prospective(&output_root)?;
-        let assets_root = assets.map(absolute_normalized).transpose()?;
-        let assets_root = if let Some(assets_root) = assets_root {
-            let physical = resolve_prospective(&assets_root)?;
+        let assets_root = if let Some(assets_root) = assets {
+            let physical = resolve_prospective(assets_root)?;
             if physical.starts_with(&output_root) || output_root.starts_with(&physical) {
                 return Err(Error::Invalid(
                     "preview assets and output trees must not overlap".into(),
@@ -80,6 +79,31 @@ impl ProtectedInputPolicy {
             output_root,
             assets_root,
         })
+    }
+
+    pub(crate) fn output_root(&self) -> &Path {
+        &self.output_root
+    }
+
+    pub(crate) fn assets_root(&self) -> Option<&Path> {
+        self.assets_root.as_deref()
+    }
+
+    pub(crate) fn check_asset_root(&self, path: &Path) -> Result<(), Error> {
+        let Some(bound) = &self.assets_root else {
+            return Err(Error::Invalid(
+                "preview has no bound assets directory".into(),
+            ));
+        };
+        let current = resolve_prospective(path)?;
+        if &current == bound {
+            Ok(())
+        } else {
+            Err(Error::Invalid(format!(
+                "preview assets path changed physical location: {}",
+                path.display()
+            )))
+        }
     }
 
     pub(crate) fn check_allowed(&self, path: &Path, label: &str) -> Result<(), Error> {
@@ -165,7 +189,7 @@ pub(crate) fn ensure_regular_file(path: &Path, label: &str) -> Result<(), Error>
 }
 
 fn absolute_normalized(path: &Path) -> Result<PathBuf, Error> {
-    let absolute = if path.is_absolute() {
+    Ok(if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
@@ -173,76 +197,50 @@ fn absolute_normalized(path: &Path) -> Result<PathBuf, Error> {
                 Error::Invalid(format!("failed to resolve current directory: {error}"))
             })?
             .join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Normal(name) => normalized.push(name),
-        }
-    }
-    Ok(normalized)
+    })
 }
 
 /// Resolve an existing or missing leaf through all existing symlink ancestors.
 /// This is used only to compare a candidate with the managed preview root.
-fn resolve_prospective(path: &Path) -> Result<PathBuf, Error> {
-    resolve_prospective_inner(&absolute_normalized(path)?, 32)
-}
-
-fn resolve_prospective_inner(path: &Path, links_left: usize) -> Result<PathBuf, Error> {
-    if links_left == 0 {
-        return Err(Error::Invalid(format!(
-            "too many symbolic links while resolving input {}",
-            path.display()
-        )));
-    }
-    if let Ok(canonical) = path.canonicalize() {
-        return Ok(canonical);
-    }
-    let mut ancestor = path;
-    let mut suffix = VecDeque::new();
-    loop {
-        match fs::symlink_metadata(ancestor) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                let target =
-                    fs::read_link(ancestor).map_err(|error| Error::read(ancestor, error))?;
-                let mut resolved = if target.is_absolute() {
-                    target
-                } else {
-                    ancestor.parent().unwrap_or(Path::new("/")).join(target)
-                };
-                for name in &suffix {
-                    resolved.push(name);
+pub(crate) fn resolve_prospective(path: &Path) -> Result<PathBuf, Error> {
+    let absolute = absolute_normalized(path)?;
+    let mut resolved = PathBuf::new();
+    let mut missing = VecDeque::<std::ffi::OsString>::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !missing.is_empty() {
+                    return Err(Error::Invalid(format!(
+                        "cannot resolve a parent segment after a missing input component in {}",
+                        absolute.display()
+                    )));
                 }
-                return resolve_prospective_inner(&absolute_normalized(&resolved)?, links_left - 1);
+                resolved.pop();
             }
-            Ok(_) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = ancestor.file_name() else {
-                    return Err(Error::read(path, error));
-                };
-                suffix.push_front(name.to_os_string());
-                let Some(parent) = ancestor.parent() else {
-                    return Err(Error::read(path, error));
-                };
-                ancestor = parent;
+            Component::Normal(name) if missing.is_empty() => {
+                let candidate = resolved.join(name);
+                match fs::symlink_metadata(&candidate) {
+                    Ok(_) => {
+                        resolved = candidate
+                            .canonicalize()
+                            .map_err(|error| Error::read(&candidate, error))?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        missing.push_back(name.to_os_string());
+                    }
+                    Err(error) => return Err(Error::read(&candidate, error)),
+                }
             }
-            Err(error) => return Err(Error::read(ancestor, error)),
+            Component::Normal(name) => missing.push_back(name.to_os_string()),
         }
     }
-    let mut physical = ancestor
-        .canonicalize()
-        .map_err(|error| Error::read(ancestor, error))?;
-    for name in suffix {
-        physical.push(name);
+    for name in missing {
+        resolved.push(name);
     }
-    Ok(physical)
+    Ok(resolved)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

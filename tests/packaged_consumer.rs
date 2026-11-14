@@ -541,6 +541,9 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         "Cargo package archive exists: {}",
         archive.display()
     );
+    let archive_sha256 = sha256(&archive);
+    let artifact_namespace = cargo_target.join("archive-artifacts").join(&archive_sha256);
+    fs::create_dir_all(&artifact_namespace).expect("archive-keyed artifact namespace");
     let archive_size = fs::metadata(&archive).expect("archive metadata").len();
     assert!(
         archive_size <= 10_000_000,
@@ -652,7 +655,7 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
     }
 
     let install_root = run_root.join("cargo-install-root");
-    let install_target = cargo_target.join("install");
+    let install_target = artifact_namespace.join("install");
     checked(
         Command::new(cargo())
             .args(["install", "--path"])
@@ -762,6 +765,17 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         let (headers, body) = installed_http_get(&url, route);
         assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
         assert!(String::from_utf8_lossy(&body).contains("Weather"));
+        let mut path_discriminators = Vec::new();
+        for path in ["//reference", "/%2freference"] {
+            let (bad_headers, bad_body) = installed_http_get(&url, path);
+            assert!(
+                bad_headers.starts_with("HTTP/1.1 400"),
+                "raw/encoded slash discriminator {path}: {bad_headers}"
+            );
+            assert!(!bad_headers.to_ascii_lowercase().contains("location:"));
+            assert_eq!(bad_body, b"bad request");
+            path_discriminators.push(json!({"path": path, "status": 400}));
+        }
         let asset_path = match prefix {
             Some(prefix) => format!("{prefix}/assets/download.csv"),
             None => "/assets/download.csv".into(),
@@ -776,6 +790,7 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             "output": preview_output,
             "asset_source": caller_assets.clone(),
             "external_build_tools_on_path": false,
+            "slash_discriminators": path_discriminators,
             "ctrl_c_exit": true,
         }));
     }
@@ -1104,7 +1119,10 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         Command::new(cargo())
             .args(["generate-lockfile", "--offline"])
             .current_dir(&library_consumer)
-            .env("CARGO_TARGET_DIR", cargo_target.join("library-consumer"))
+            .env(
+                "CARGO_TARGET_DIR",
+                artifact_namespace.join("library-consumer"),
+            )
             .output()
             .expect("generate real external library lockfile"),
         "cargo generate-lockfile --offline for library consumer",
@@ -1123,7 +1141,10 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         .arg(site_source.join("config.json"))
         .arg(&library_output)
         .current_dir(&library_consumer)
-        .env("CARGO_TARGET_DIR", cargo_target.join("library-consumer"));
+        .env(
+            "CARGO_TARGET_DIR",
+            artifact_namespace.join("library-consumer"),
+        );
     let library_result = checked(
         library_run
             .output()
@@ -1144,7 +1165,7 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
     let (library_source_files, library_source_bytes) = inventory(&library_output);
     assert!(library_source_files >= 20);
 
-    let preview_target = cargo_target.join("library-consumer");
+    let preview_target = artifact_namespace.join("library-consumer");
     let preview_build = Command::new(cargo())
         .args([
             "build",
@@ -1172,6 +1193,62 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
                 .flatten()
         })
         .expect("resolve external preview executable from Cargo compiler-artifact JSON");
+
+    let external_preview_consumer = run_root.join("external-preview-consumer");
+    fs::create_dir_all(external_preview_consumer.join("src"))
+        .expect("create live-preview-only consumer");
+    fs::write(
+        external_preview_consumer.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"packaged-external-preview-consumer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nakibiyori = {{ path = \"{package_path}\", default-features = false, features = [\"live-preview\"] }}\n"
+        ),
+    )
+    .expect("write live-preview-only consumer manifest");
+    fs::copy(
+        manifest_dir.join("tests/fixtures/packaged_preview.rs"),
+        external_preview_consumer.join("src/main.rs"),
+    )
+    .expect("copy live-preview-only consumer source");
+    checked(
+        Command::new(cargo())
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&external_preview_consumer)
+            .env(
+                "CARGO_TARGET_DIR",
+                artifact_namespace.join("live-preview-only-consumer"),
+            )
+            .output()
+            .expect("generate live-preview-only consumer lockfile"),
+        "cargo generate-lockfile for live-preview-only consumer",
+    );
+    let external_preview_build = Command::new(cargo())
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--message-format=json-render-diagnostics",
+        ])
+        .current_dir(&external_preview_consumer)
+        .env(
+            "CARGO_TARGET_DIR",
+            artifact_namespace.join("live-preview-only-consumer"),
+        )
+        .output()
+        .expect("build live-preview-only consumer");
+    let external_preview_build = checked(
+        external_preview_build,
+        "build live-preview-only packaged preview consumer",
+    );
+    let external_preview_binary = String::from_utf8_lossy(&external_preview_build.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|message| {
+            (message["reason"] == "compiler-artifact"
+                && message["target"]["name"] == "packaged-external-preview-consumer")
+                .then(|| message["executable"].as_str().map(PathBuf::from))
+                .flatten()
+        })
+        .expect("resolve live-preview-only binary from Cargo artifact JSON");
 
     let moved_source = extract_root.join(format!("{package_stem}-unavailable"));
     fs::rename(&package_source, &moved_source)
@@ -1230,6 +1307,55 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             "outside_extracted_package_at_execution": true,
             "native_tools_on_path": false,
             "watched_edit_rebuilt": true,
+            "public_control_cancel_joined": true,
+        }));
+    }
+    let mut external_previews = Vec::new();
+    for (name, base_path, route) in [
+        ("root", "", "/"),
+        ("prefix", "/external-prefix", "/external-prefix/"),
+    ] {
+        let preview_output = external
+            .join("target")
+            .join(format!("external-live-preview-{name}"));
+        let mut command = Command::new(&external_preview_binary);
+        command
+            .arg(site_source.join("config.json"))
+            .arg(&preview_output)
+            .arg(base_path)
+            .env("PATH", "/usr/bin:/bin")
+            .env("AKIBIYORI_COBALT", &cobalt_resolved)
+            .env("AKIBIYORI_PAGEFIND", &pagefind_resolved)
+            .current_dir(&external);
+        let preview = LibraryPreview::start(command);
+        let url = preview.ready_url();
+        assert!(url.ends_with(route), "external-engine Ready URL: {url}");
+        let (headers, body) = installed_http_get(&url, route);
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        assert!(String::from_utf8_lossy(&body).contains("Weather"));
+        let mut slash_discriminators = Vec::new();
+        for path in ["//reference", "/%2freference"] {
+            let (bad_headers, bad_body) = installed_http_get(&url, path);
+            assert!(bad_headers.starts_with("HTTP/1.1 400"), "{bad_headers}");
+            assert!(!bad_headers.to_ascii_lowercase().contains("location:"));
+            assert_eq!(bad_body, b"bad request");
+            slash_discriminators.push(json!({"path": path, "status": 400}));
+        }
+        preview.stop();
+        external_previews.push(json!({
+            "kind": name,
+            "url": url,
+            "output": preview_output,
+            "feature_set": "default-features=false, live-preview",
+            "binary": external_preview_binary.clone(),
+            "binary_sha256": sha256(&external_preview_binary),
+            "cobalt": cobalt_resolved,
+            "cobalt_version": cobalt_version,
+            "cobalt_sha256": sha256(&cobalt_resolved),
+            "pagefind": pagefind_resolved,
+            "pagefind_version": pagefind_version,
+            "pagefind_sha256": sha256(&pagefind_resolved),
+            "slash_discriminators": slash_discriminators,
             "public_control_cancel_joined": true,
         }));
     }
@@ -1296,6 +1422,7 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             "external_consumer_outside_checkout": !external_real.starts_with(&checkout_real),
             "external_consumer_outside_extracted_package": !external_real.starts_with(&package_source_real),
             "external_library_preview": library_previews,
+            "external_engine_live_preview": external_previews,
             "build_inventories": build_inventories,
             "all_families_source": all_families_source,
             "all_families_source_inventory": inventory(&all_families_source),
@@ -1307,6 +1434,8 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             "library_generated_source_sha256": tree_hashes(&library_output),
             "source_independence_output": independence_output,
             "installed_previews": installed_previews,
+            "archive_sha256": archive_sha256,
+            "artifact_namespace": artifact_namespace,
         }))
         .expect("serialize receipt")
     )

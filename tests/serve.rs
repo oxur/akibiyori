@@ -1053,6 +1053,72 @@ fn cli_rejects_fifo_config_and_showcase_inputs_without_blocking() {
 
 #[cfg(unix)]
 #[test]
+fn post_ready_fifo_authored_input_fails_and_recovers_as_regular_file() {
+    use std::process::Command;
+
+    let temp = TempDir::new().expect("post-Ready FIFO fixture");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let config_path = project.join("config.json");
+    let output = temp.path().join("preview");
+    let options = ServeOptions::new(BuildOptions::new(&config_path, &output))
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, events) = RunningPreview::start(options);
+    let ready = wait_event(&events, |event| matches!(event, PreviewEvent::Ready { .. }));
+    let address = match ready {
+        PreviewEvent::Ready { address, .. } => address,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+
+    let fifo = project.join("content/post-ready.md");
+    let fifo_result = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("create a real post-Ready FIFO");
+    assert!(fifo_result.success());
+    let original = fs::read(&config_path).unwrap();
+    let mut config: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    config["pages"][0]["source"] = serde_json::Value::String("content/post-ready.md".into());
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    let failed = wait_event(&events, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    assert!(matches!(failed, PreviewEvent::BuildFailed { .. }));
+    let (last_good_headers, last_good_body) = request(address, "/", "GET");
+    assert!(
+        last_good_headers.starts_with("HTTP/1.1 200"),
+        "{last_good_headers}"
+    );
+    assert!(String::from_utf8_lossy(&last_good_body).contains("Observatory Catalog"));
+
+    fs::remove_file(&fifo).expect("remove FIFO input without opening it");
+    fs::write(
+        &fifo,
+        "# Repaired from FIFO\n\nA regular file is now available.\n",
+    )
+    .expect("replace FIFO with a real authored Markdown file");
+    let rebuilt = wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    assert!(matches!(rebuilt, PreviewEvent::Rebuilt { .. }));
+    let (repaired_headers, repaired_body) = request(address, "/", "GET");
+    assert!(
+        repaired_headers.starts_with("HTTP/1.1 200"),
+        "{repaired_headers}"
+    );
+    assert!(String::from_utf8_lossy(&repaired_body).contains("Repaired from FIFO"));
+    fs::write(&config_path, original).expect("restore authored selection");
+    wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    service.stop().expect("cancel and join repaired preview");
+}
+
+#[cfg(unix)]
+#[test]
 fn changed_config_cannot_select_a_generated_preview_markdown_source() {
     use std::os::unix::fs::symlink;
 
@@ -1143,6 +1209,165 @@ fn changed_config_cannot_select_a_generated_preview_markdown_source() {
     service
         .stop()
         .expect("preview stops and releases its lease");
+}
+
+#[cfg(unix)]
+#[test]
+fn output_alias_parent_segments_bind_generated_input_rejection_to_physical_root() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().expect("output spelling live-preview fixture");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let physical = project.join("physical");
+    fs::create_dir_all(physical.join("subdir")).expect("create real output parent");
+    symlink(physical.join("subdir"), project.join("alias"))
+        .expect("create directory alias used by output spelling");
+    let config_path = project.join("config.json");
+    let requested = project.join("alias/../preview");
+    let physical_output = physical.join("preview");
+    let options = ServeOptions::new(BuildOptions::new(&config_path, &requested))
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, events) = RunningPreview::start(options);
+    let ready = wait_event(&events, |event| matches!(event, PreviewEvent::Ready { .. }));
+    let (address, site_root) = match ready {
+        PreviewEvent::Ready {
+            address, site_root, ..
+        } => (address, site_root),
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert_eq!(
+        site_root
+            .ancestors()
+            .find(|path| path.join(".akibiyori-preview-state").is_dir())
+            .unwrap(),
+        physical_output.canonicalize().unwrap()
+    );
+    let generated = site_root.parent().unwrap().join("source/pages/2f.md");
+    assert!(generated.is_file(), "actual generated Markdown exists");
+
+    let original_config = fs::read(&config_path).unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&original_config).unwrap();
+    let canonical_project = project.canonicalize().unwrap();
+    changed["pages"][0]["source"] = serde_json::Value::String(
+        generated
+            .strip_prefix(&canonical_project)
+            .expect("generated input is inside project root")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    fs::write(&config_path, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+    let failure = wait_event(&events, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    assert!(matches!(failure, PreviewEvent::BuildFailed { .. }));
+    let (headers, body) = request(address, "/", "GET");
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert!(String::from_utf8_lossy(&body).contains("Observatory Catalog"));
+    assert!(
+        !matches!(
+            events.recv_timeout(Duration::from_secs(1)),
+            Ok(PreviewEvent::BuildFailed { .. })
+        ),
+        "unchanged forbidden selection settles without a repeated build"
+    );
+    fs::write(&config_path, original_config).expect("restore valid authored selection");
+    wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    service.stop().expect("release output owner after recovery");
+}
+
+#[cfg(unix)]
+#[test]
+fn retargeted_asset_parent_fails_closed_and_restoring_bound_path_recovers() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().expect("asset retarget live-preview fixture");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let first_root = temp.path().join("A/subdir");
+    let second_root = temp.path().join("B/subdir");
+    fs::create_dir_all(&first_root).expect("create originally bound assets");
+    fs::create_dir_all(&second_root).expect("create replacement assets");
+    fs::write(first_root.join("first.csv"), b"bound,asset\n").expect("write bound asset");
+    fs::write(
+        second_root.join("replacement-only.csv"),
+        b"other,referent\n",
+    )
+    .expect("write replacement-only asset");
+    let alias = temp.path().join("asset-alias");
+    symlink(temp.path().join("A"), &alias).expect("select original asset parent");
+    let assets = alias.join("subdir");
+    let options = ServeOptions::new(BuildOptions::new(
+        project.join("config.json"),
+        temp.path().join("preview"),
+    ))
+    .with_assets(assets.clone())
+    .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, events) = RunningPreview::start(options);
+    let ready = wait_event(&events, |event| matches!(event, PreviewEvent::Ready { .. }));
+    let address = match ready {
+        PreviewEvent::Ready { address, .. } => address,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    let (initial_headers, initial_body) = request(address, "/assets/first.csv", "GET");
+    assert!(
+        initial_headers.starts_with("HTTP/1.1 200"),
+        "{initial_headers}"
+    );
+    assert_eq!(initial_body, b"bound,asset\n");
+
+    fs::remove_file(&alias).expect("remove original parent alias");
+    symlink(temp.path().join("B"), &alias).expect("retarget assets to another physical root");
+    let failed = wait_event(&events, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    assert!(matches!(failed, PreviewEvent::BuildFailed { .. }));
+    let (last_good_headers, last_good_body) = request(address, "/assets/first.csv", "GET");
+    assert!(
+        last_good_headers.starts_with("HTTP/1.1 200"),
+        "{last_good_headers}"
+    );
+    assert_eq!(last_good_body, b"bound,asset\n");
+    let (replacement_headers, _) = request(address, "/assets/replacement-only.csv", "GET");
+    assert!(
+        replacement_headers.starts_with("HTTP/1.1 404"),
+        "{replacement_headers}"
+    );
+    assert!(
+        !matches!(
+            events.recv_timeout(Duration::from_secs(1)),
+            Ok(PreviewEvent::BuildFailed { .. })
+        ),
+        "an unchanged rejected asset target does not cause repeated builds"
+    );
+
+    fs::remove_file(&alias).expect("remove redirected asset alias");
+    symlink(temp.path().join("A"), &alias).expect("restore originally bound physical path");
+    wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    fs::remove_dir_all(&first_root).expect("remove same-path assets directory");
+    let missing = wait_event(&events, |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    assert!(matches!(missing, PreviewEvent::BuildFailed { .. }));
+    fs::create_dir_all(&first_root).expect("recreate assets at the bound physical path");
+    fs::write(first_root.join("first.csv"), b"bound,asset\n")
+        .expect("restore asset membership at the same path");
+    wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    service
+        .stop()
+        .expect("release preview after asset recovery");
 }
 
 #[cfg(unix)]
@@ -1355,6 +1580,56 @@ fn initial_failure_returns_without_events_and_releases_preview_lease() {
         fs::read(&retained_index).expect("last successful tree survives failed restart"),
         previous_bytes
     );
+}
+
+#[test]
+fn initial_pipeline_failure_after_listener_and_watcher_setup_releases_resources() {
+    let temp = TempDir::new().expect("pipeline failure fixture");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory");
+    for watch in [true, false] {
+        let project = temp.path().join(if watch { "watched" } else { "no-watch" });
+        copy_tree(&source, &project);
+        let config = project.join("config.json");
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        let contract = project.join(value["contracts"][0]["path"].as_str().unwrap());
+        let original_contract = fs::read(&contract).expect("read valid contract");
+        fs::write(&contract, b"not a valid OpenAPI document").expect("corrupt contract body");
+        let output = temp.path().join(if watch {
+            "watched-output"
+        } else {
+            "no-watch-output"
+        });
+        let mut options = ServeOptions::new(BuildOptions::new(&config, &output))
+            .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        if !watch {
+            options = options.without_watch();
+        }
+        let event_count = std::cell::Cell::new(0);
+        let error = serve(&options, &PreviewControl::default(), |_| {
+            event_count.set(event_count.get() + 1)
+        })
+        .expect_err("invalid contract fails the initial real generation");
+        assert!(
+            error.to_string().contains("contract") || error.to_string().contains("JSON"),
+            "pipeline error should identify the invalid real contract: {error}"
+        );
+        assert_eq!(event_count.get(), 0, "initial failures emit no events");
+        let heads: serde_json::Value = serde_json::from_slice(
+            &fs::read(output.join(".akibiyori-preview-state/heads.json"))
+                .expect("initial failure commits heads after acquiring output lease"),
+        )
+        .expect("parse failed generation heads");
+        assert!(heads["current"].is_null());
+        assert!(heads["latest_failed"].as_str().is_some());
+
+        fs::write(&contract, original_contract).expect("repair contract at same path");
+        let (service, events) = RunningPreview::start(options);
+        let ready = wait_event(&events, |event| matches!(event, PreviewEvent::Ready { .. }));
+        assert!(matches!(ready, PreviewEvent::Ready { .. }));
+        service
+            .stop()
+            .expect("repaired retry proves listener, watcher, and output lease were released");
+    }
 }
 
 #[test]
@@ -1944,6 +2219,13 @@ fn cancellation_during_real_retired_generation_prune_keeps_committed_heads() {
         count_at_cancel > 0 && count_at_cancel < FILES,
         "observed real partial remove_dir_all progress before cancellation: {count_at_cancel}/{FILES}"
     );
+    let count_after_cancel_return = fs::read_dir(&payload)
+        .map(|entries| entries.filter_map(Result::ok).count())
+        .unwrap_or(0);
+    assert!(
+        count_after_cancel_return > 0,
+        "the real prune payload still exists when PreviewControl::cancel returns"
+    );
     service
         .stop()
         .expect("cancellation joins service after synchronous prune");
@@ -1969,6 +2251,114 @@ fn cancellation_during_real_retired_generation_prune_keeps_committed_heads() {
         count_at_cancel > 0,
         "payload still existed when cancellation was requested"
     );
+}
+
+#[test]
+fn cancellation_during_initial_success_prune_commits_heads_without_ready() {
+    let temp = TempDir::new().expect("initial prune cancellation fixture");
+    let project = temp.path().join("project");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let page = project.join("content/index.md");
+    let output = temp.path().join("preview-output");
+    let options = ServeOptions::new(BuildOptions::new(
+        project.join("config.json"),
+        output.clone(),
+    ))
+    .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+
+    let (first_service, first_events) = RunningPreview::start(options.clone());
+    let first_ready = wait_event(&first_events, |event| {
+        matches!(event, PreviewEvent::Ready { .. })
+    });
+    let first_root = match first_ready {
+        PreviewEvent::Ready { site_root, .. } => site_root,
+        other => panic!("expected initial Ready, got {other:?}"),
+    };
+    fs::write(&page, b"# Generation two\n\nRestart prune setup.\n").unwrap();
+    let second = wait_event(&first_events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    assert!(matches!(second, PreviewEvent::Rebuilt { .. }));
+    let first_generation = first_root
+        .ancestors()
+        .find(|path| path.join(".generation.json").is_file())
+        .unwrap()
+        .to_path_buf();
+    first_service.stop().expect("stop after G2 committed");
+
+    let payload = first_generation.join("initial-prune-payload");
+    fs::create_dir(&payload).expect("create old G1 payload");
+    const FILES: usize = 8_000;
+    for index in 0..FILES {
+        fs::write(payload.join(format!("{index:05}.bin")), [index as u8; 256])
+            .expect("populate bounded G1 payload");
+    }
+    let state = first_generation.parent().and_then(Path::parent).unwrap();
+    let prior_heads: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join("heads.json")).unwrap()).unwrap();
+    assert_eq!(
+        prior_heads["previous"],
+        first_generation
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    let (restart, restart_events) = RunningPreview::start(options.clone());
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut partial = 0usize;
+    while Instant::now() < deadline {
+        let count = fs::read_dir(&payload)
+            .map(|entries| entries.filter_map(Result::ok).count())
+            .unwrap_or(0);
+        if count > 0 && count < FILES {
+            partial = count;
+            restart.control.cancel();
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        partial > 0 && partial < FILES,
+        "initial success pruned real G1 payload: {partial}/{FILES}"
+    );
+    let payload_after_cancel = fs::read_dir(&payload)
+        .map(|entries| entries.filter_map(Result::ok).count())
+        .unwrap_or(0);
+    assert!(
+        payload_after_cancel > 0,
+        "G1 payload remains when cancel returns"
+    );
+    restart
+        .stop()
+        .expect("initial prune cancellation joins service");
+    assert!(
+        matches!(
+            restart_events.recv_timeout(Duration::from_millis(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ),
+        "the cancelled initial attempt emitted no Ready/Rebuilt event"
+    );
+    let heads: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join("heads.json")).unwrap()).unwrap();
+    assert_ne!(heads["current"], heads["previous"]);
+    assert!(heads["latest_failed"].is_null());
+    assert!(
+        !first_generation.exists(),
+        "the successfully pruned G1 is retired"
+    );
+
+    let (retry, retry_events) = RunningPreview::start(options);
+    wait_event(&retry_events, |event| {
+        matches!(event, PreviewEvent::Ready { .. })
+    });
+    retry
+        .stop()
+        .expect("initial-cancel path releases output lease");
 }
 
 #[test]
