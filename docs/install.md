@@ -30,7 +30,7 @@ cobalt --version
 pagefind --version
 ```
 
-Contributors running the full `make check` need both supported executables for its real explicit-tool compatibility tests. Ordinary default site builds need neither. Optional icon regeneration uses ImageMagick 7's `magick` command; see [icon tooling](icons/).
+Contributors running the full `make check` need both supported executables for its real explicit-tool compatibility tests. Ordinary default site builds need neither. Optional icon regeneration uses ImageMagick 7's `magick` command; see [icon tooling](../icons/).
 
 ## Check for an existing CLI
 
