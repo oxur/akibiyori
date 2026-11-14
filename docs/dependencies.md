@@ -19,9 +19,19 @@ The workflow checks the archive SHA-256 values before extracting the named Cobal
 
 The direct Rust dependencies are declared in `Cargo.toml` and resolved by `Cargo.lock`. The generator uses Ammonia 4.2.5 for its fixed HTML allowlist, pulldown-cmark 0.13.6 for Markdown, Syntect 5.2.0 for bounded code highlighting, and yaml-rust2 0.13.0 for supported YAML input. The default `bundled-build` feature adds cobalt-bin 0.20.4, cobalt-config 0.19.9, Pagefind 1.5.2 and Tokio 1 for the owned worker runtime. Cobalt is dual MIT/Apache-2.0; Pagefind is MIT. Cargo Audit checks the locked Rust graph against the RustSec advisory database; it does not scan native executables, browser bundles or every possible use of a dependency.
 
-The dated package-candidate scan used cargo-audit 0.23.0 and RustSec database commit `4ef2df8e806a65e2f1ecc14f56f51249062b23d6` (2026-11-13). It found no vulnerability in the 150-package graph. It reported two unmaintained transitive crates through Syntect: bincode 1.3.3 (RUSTSEC-2025-0141) and yaml-rust 0.4.5 (RUSTSEC-2024-0320). Akibiyori calls Syntect for syntax highlighting and does not directly call either crate; the supported YAML reader uses yaml-rust2. These warnings remain visible for maintainer review and are not suppressed or treated as resolved.
+The Arc17 candidate scan used cargo-audit 0.23.0 with RustSec database commit `4ef2df8e806a65e2f1ecc14f56f51249062b23d6` (2026-11-13). It scanned 386 crate dependencies and found no vulnerability advisories. It reported five allowed warnings for unmaintained crates, with no fixed upgrades listed:
 
-That dated result covers the earlier 0.1.0-rc1 dependency graph, not this next-candidate graph with the bundled engines. `cargo-audit` was not installed in the local implementation environment, so no current RustSec result is claimed for the expanded graph. Run `cargo audit` with a refreshed advisory database before release and record any new advisories or maintenance warnings.
+| Crate | Advisory | Dependency path |
+| --- | --- | --- |
+| `anymap2` 0.13.0 | RUSTSEC-2026-0319 | `liquid-core`, used by Cobalt and `cobalt-config` |
+| `bincode` 1.3.3 | RUSTSEC-2025-0141 | Syntect, used directly and by Cobalt's `engarde` |
+| `proc-macro-error` 1.0.4 | RUSTSEC-2024-0370 | Pagefind's `rust-patch-derive` / `rust-patch` chain |
+| `unsafe-libyaml` 0.2.11 | RUSTSEC-2024-0449 | `serde_yaml` 0.9, used by Cobalt and `cobalt-config` |
+| `yaml-rust` 0.4.5 | RUSTSEC-2024-0320 | Syntect and Pagefind's `serde_yaml` 0.8 / `twelf` chain |
+
+These warnings remain visible for maintainer review; they are not suppressed or treated as resolved. The supported YAML reader's direct parser remains `yaml-rust2`.
+
+An earlier dated scan of the 0.1.0-rc1 graph reported 150 packages and two unmaintained transitive crates through Syntect: bincode 1.3.3 (RUSTSEC-2025-0141) and yaml-rust 0.4.5 (RUSTSEC-2024-0320). That historical result does not describe or replace the expanded bundled-engine graph scan above. Rerun `cargo audit` with a refreshed advisory database before release and record any new advisories or maintenance warnings.
 
 The earlier locked Ammonia 4.2.4 version appeared in RUSTSEC-2026-0533; the candidate updates that direct pin to upstream 4.2.5. The current Markdown sanitizer has a fixed explicit tag allowlist that excludes the advisory's raw-text gadget tags and removes SVG and MathML elements. This is a bounded applicability observation, not proof that every caller input is harmless or a substitute for keeping the dependency updated.
 
