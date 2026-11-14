@@ -480,7 +480,7 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
     );
 
     let cli_path = env::join_paths([bin_path.as_os_str()]).expect("isolated installed CLI PATH");
-    let absent_native_tools = Command::new("sh")
+    let absent_native_tools = Command::new("/bin/sh")
         .args([
             "-c",
             "! command -v cobalt >/dev/null && ! command -v pagefind >/dev/null",
