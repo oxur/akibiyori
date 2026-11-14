@@ -25,7 +25,9 @@ fn cargo() -> OsString {
 }
 
 fn native_program(env_name: &str, fallback: &str) -> OsString {
-    env::var_os(env_name).unwrap_or_else(|| OsString::from(fallback))
+    env::var_os(env_name)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsString::from(fallback))
 }
 
 fn sha256(path: &Path) -> String {
@@ -149,31 +151,25 @@ fn resolved_native(program: &OsStr, path: &OsStr) -> PathBuf {
             panic!("resolve native tool {}: {error}", candidate.display())
         });
     }
-    let mut command = Command::new("sh");
-    command
+    let output = Command::new("sh")
         .args(["-c", "command -v \"$1\"", "akibiyori-tool"])
         .arg(program)
-        .env("PATH", path);
-    let output = checked(
-        command
-            .output()
-            .expect("resolve native executable through PATH"),
-        "command -v native tool",
-    );
-    let resolved = String::from_utf8(output.stdout).expect("native command path UTF-8");
+        .env("PATH", path)
+        .output()
+        .expect("resolve actual native executable through PATH");
+    let output = checked(output, "command -v native build engine");
+    let resolved = String::from_utf8(output.stdout).expect("native executable path UTF-8");
     PathBuf::from(resolved.trim())
         .canonicalize()
-        .unwrap_or_else(|error| panic!("canonicalize native tool path: {error}"))
+        .unwrap_or_else(|error| panic!("canonicalize native executable path: {error}"))
 }
 
 fn native_version(program: &Path) -> String {
-    let output = checked(
-        Command::new(program)
-            .arg("--version")
-            .output()
-            .unwrap_or_else(|error| panic!("run {} --version: {error}", program.display())),
-        "native tool --version",
-    );
+    let output = Command::new(program)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|error| panic!("run {} --version: {error}", program.display()));
+    let output = checked(output, "native build engine --version");
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
@@ -483,14 +479,24 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         format!("akibiyori {package_version}")
     );
 
-    let native_path = env::var_os("PATH").unwrap_or_default();
-    let mut executable_paths = vec![bin_path.clone()];
-    executable_paths.extend(env::split_paths(&native_path));
-    let cli_path = env::join_paths(&executable_paths).expect("external CLI PATH");
+    let cli_path = env::join_paths([bin_path.as_os_str()]).expect("isolated installed CLI PATH");
+    let absent_native_tools = Command::new("sh")
+        .args([
+            "-c",
+            "! command -v cobalt >/dev/null && ! command -v pagefind >/dev/null",
+        ])
+        .env("PATH", &cli_path)
+        .output()
+        .expect("check installed-only runtime PATH");
+    checked(
+        absent_native_tools,
+        "no external build engines on runtime PATH",
+    );
+    let host_path = env::var_os("PATH").unwrap_or_default();
     let cobalt = native_program("COBALT", "cobalt");
     let pagefind = native_program("PAGEFIND", "pagefind");
-    let cobalt_resolved = resolved_native(&cobalt, &cli_path);
-    let pagefind_resolved = resolved_native(&pagefind, &cli_path);
+    let cobalt_resolved = resolved_native(&cobalt, &host_path);
+    let pagefind_resolved = resolved_native(&pagefind, &host_path);
     let cobalt_version = native_version(&cobalt_resolved);
     let pagefind_version = native_version(&pagefind_resolved);
     let external = run_root.join("consumer");
@@ -521,13 +527,8 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             command.args(["--base-path", base_path]);
         }
         command
-            .arg("--cobalt")
-            .arg(&cobalt_resolved)
-            .arg("--pagefind")
-            .arg(&pagefind_resolved)
             .env("PATH", &cli_path)
-            .env("COBALT", &cobalt)
-            .env("PAGEFIND", &pagefind)
+            .env_remove("PAGEFIND_UNSTABLE_INDEX_CHUNK_SIZE")
             .current_dir(&external);
         let build_result = checked(
             command
@@ -558,6 +559,22 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
                 .is_file()
         );
         assert!(served.join("pagefind/pagefind-entry.json").is_file());
+        assert!(served.join("pagefind/pagefind-ui.js").is_file());
+        assert!(served.join("pagefind/pagefind-ui.css").is_file());
+        assert!(
+            fs::read_dir(served.join("pagefind"))
+                .expect("Pagefind bundle directory")
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    let name = entry.file_name();
+                    name.to_string_lossy().starts_with("wasm.")
+                        && entry
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext == "pagefind")
+                }),
+            "Pagefind WebAssembly bundle exists"
+        );
         let homepage = fs::read_to_string(served.join("index.html")).expect("read built homepage");
         assert!(homepage.contains("Weather Station"));
         assert!(homepage.contains("data-aki-theme=\"botanist\""));
@@ -666,6 +683,49 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             "site_sha256": tree_hashes(&served),
         }));
     }
+
+    let explicit_output = external.join("target/explicit-tools-prefix-build");
+    let explicit_result = Command::new("akibiyori")
+        .args(["build", "--config"])
+        .arg(site_source.join("config.json"))
+        .args(["--output"])
+        .arg(&explicit_output)
+        .args(["--base-path", "/explicit-tools", "--cobalt"])
+        .arg(&cobalt_resolved)
+        .arg("--pagefind")
+        .arg(&pagefind_resolved)
+        .env("PATH", &cli_path)
+        .env_remove("PAGEFIND_UNSTABLE_INDEX_CHUNK_SIZE")
+        .current_dir(&external)
+        .output()
+        .expect("run installed CLI with explicit actual executables");
+    checked(
+        explicit_result,
+        "installed CLI explicit external-tool prefix build",
+    );
+    let explicit_served = explicit_output.join("site/explicit-tools");
+    assert!(explicit_served.join("index.html").is_file());
+    assert!(
+        explicit_served
+            .join("pagefind/pagefind-entry.json")
+            .is_file()
+    );
+    assert!(explicit_served.join("pagefind/pagefind-ui.js").is_file());
+    assert!(explicit_served.join("pagefind/pagefind-ui.css").is_file());
+    assert!(
+        fs::read_dir(explicit_served.join("pagefind"))
+            .expect("explicit Pagefind bundle directory")
+            .filter_map(Result::ok)
+            .any(|entry| {
+                let name = entry.file_name();
+                name.to_string_lossy().starts_with("wasm.")
+                    && entry
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "pagefind")
+            }),
+        "explicit Pagefind WebAssembly bundle exists"
+    );
 
     let demo_config_path = site_source.join("config-all-themes.json");
     let mut demo_config: Value =
@@ -815,11 +875,8 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         .arg(site_source.join("config.json"))
         .args(["--output"])
         .arg(&independence_output)
-        .arg("--cobalt")
-        .arg(&cobalt_resolved)
-        .arg("--pagefind")
-        .arg(&pagefind_resolved)
         .env("PATH", &cli_path)
+        .env_remove("PAGEFIND_UNSTABLE_INDEX_CHUNK_SIZE")
         .current_dir(&external);
     checked(
         independent_build
@@ -849,15 +906,25 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             "installed_binary": command_resolved,
             "installed_binary_sha256": sha256(&installed_bin),
             "version": String::from_utf8_lossy(&version.stdout).trim(),
-            "cobalt": {
-                "path": cobalt_resolved,
-                "version": cobalt_version,
-                "sha256": sha256(&cobalt_resolved),
+            "build_engines": {
+                "selection": "bundled Rust libraries",
+                "cobalt_bin_crate_version": "0.20.4",
+                "cobalt_config_crate_version": "0.19.9",
+                "pagefind_crate_version": "1.5.2",
+                "external_tool_executables_on_runtime_PATH": false,
             },
-            "pagefind": {
-                "path": pagefind_resolved,
-                "version": pagefind_version,
-                "sha256": sha256(&pagefind_resolved),
+            "explicit_external_engines": {
+                "cobalt": {
+                    "path": cobalt_resolved,
+                    "version": cobalt_version,
+                    "sha256": sha256(&cobalt_resolved),
+                },
+                "pagefind": {
+                    "path": pagefind_resolved,
+                    "version": pagefind_version,
+                    "sha256": sha256(&pagefind_resolved),
+                },
+                "served_prefix": explicit_served,
             },
             "run_root": run_root,
             "external_consumer": external,

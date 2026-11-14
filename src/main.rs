@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use akibiyori::{BuildOptions, GenerationOptions, ShowcaseOptions, ThemePresentation};
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -54,12 +55,12 @@ enum Command {
         /// Theme profile presentation (deploy or demo).
         #[arg(long, value_enum)]
         theme_mode: Option<ThemePresentation>,
-        /// Cobalt executable or PATH-resolved command name.
-        #[arg(long, default_value = "cobalt")]
-        cobalt: PathBuf,
-        /// Pagefind executable or PATH-resolved command name.
-        #[arg(long, default_value = "pagefind")]
-        pagefind: PathBuf,
+        /// Explicit Cobalt executable or PATH-resolved command name; omit to use the bundled engine when available.
+        #[arg(long, value_parser = OsStringValueParser::new().map(PathBuf::from))]
+        cobalt: Option<PathBuf>,
+        /// Explicit Pagefind executable or PATH-resolved command name; omit to use the bundled engine when available.
+        #[arg(long, value_parser = OsStringValueParser::new().map(PathBuf::from))]
+        pagefind: Option<PathBuf>,
         /// Optional showcase manifest (requires --showcase-site).
         #[arg(long)]
         showcase_manifest: Option<PathBuf>,
@@ -118,8 +119,8 @@ fn main() -> std::process::ExitCode {
         } => {
             let mut options = BuildOptions::new(config, output);
             options.base_path = base_path;
-            options.cobalt = cobalt;
-            options.pagefind = pagefind;
+            options.cobalt = cobalt.unwrap_or_default();
+            options.pagefind = pagefind.unwrap_or_default();
             let showcase = match showcase_options(showcase_manifest, showcase_site) {
                 Ok(showcase) => showcase,
                 Err(error) => {

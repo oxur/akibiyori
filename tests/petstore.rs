@@ -23,7 +23,9 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 fn native_program(name: &str, fallback: &str) -> PathBuf {
-    std::env::var_os(name).map_or_else(|| PathBuf::from(fallback), PathBuf::from)
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(fallback), PathBuf::from)
 }
 
 #[test]

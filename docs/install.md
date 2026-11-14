@@ -5,9 +5,13 @@ Akibiyori 0.1.0-rc1 is a pre-release candidate. Check whether that exact version
 ## Requirements
 
 - Rust 1.95, the exercised toolchain and declared minimum.
-- Cobalt 0.20.4 and Pagefind 1.5.2 for complete native site builds.
+- Cobalt 0.20.4 and Pagefind 1.5.2 are optional when an external executable is explicitly selected.
 
-Akibiyori does not download Cobalt or Pagefind. Install Cobalt from its [official guide](https://cobalt-org.github.io/getting-started/) or with its pinned crate command:
+The default Cargo-built Akibiyori includes pinned Cobalt and Pagefind library engines and needs no separate native-tool installation for complete site builds. The registered 0.1.0-rc1 package is an earlier candidate and still requires both executables; the bundled-engine behavior described here is unreleased next-candidate source behavior.
+
+The bundled engines are enabled by the default Cargo feature `bundled-build`. Installing or building with `--no-default-features` instead selects the `cobalt` and `pagefind` commands from `PATH` when no explicit executable is supplied.
+
+To select external tools, install Cobalt from its [official guide](https://cobalt-org.github.io/getting-started/) or with its pinned crate command:
 
 ```sh
 cargo install cobalt-bin --version 0.20.4 --locked
@@ -79,8 +83,8 @@ This repository snapshot describes the command syntax; check the live registry l
 
 ## Use the installed CLI
 
-Copy the complete `examples/starter-site/` directory from the checkout or extracted package into a new directory outside the Akibiyori checkout. Follow the [consumer quick start](../quickstart/) from that copy. It builds with the installed `akibiyori` command and the actual Cobalt and Pagefind tools.
+Copy the complete `examples/starter-site/` directory from the checkout or extracted package into a new directory outside the Akibiyori checkout. Follow the [consumer quick start](../quickstart/) from that copy. The default next-candidate build uses its bundled engines; `--cobalt` and `--pagefind` select installed external executables when desired.
 
 ## Contributor builds
 
-To work on Akibiyori itself, use the repository's real build recipes from the checkout. The [contributor quick start](../quickstart/) covers project Docs, Observatory, the four-demo showcase and the external Botanist walkthrough. For source-only deterministic generation, `akibiyori generate` writes Cobalt source without running either native tool. See [configuration](../configuration/) for inputs and [Build and maintain](../maintenance/) for output ownership.
+To work on Akibiyori itself, use the repository's real build recipes from the checkout. The [contributor quick start](../quickstart/) covers project Docs, Observatory, the four-demo showcase and the external Botanist walkthrough. For source-only deterministic generation, `akibiyori generate` writes Cobalt source without running either build engine. See [configuration](../configuration/) for inputs and [Build and maintain](../maintenance/) for output ownership.

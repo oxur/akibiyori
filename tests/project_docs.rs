@@ -19,7 +19,10 @@ fn script_path() -> PathBuf {
 }
 
 fn native_program(name: &str, fallback: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| fallback.to_owned())
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 fn run_script(mode: &str, output: &Path, pagefind: &str) -> Output {

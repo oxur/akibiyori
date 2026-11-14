@@ -12,15 +12,32 @@ exclude = ["/AGENTS.md", "/.github/**", "/assets/images/drafts/**"]
 
 [dependencies]
 ammonia = "=4.2.5"
+cobalt-bin = {
+    version = "=0.20.4",
+    default-features = false,
+    features = ["syntax-highlight", "sass", "html-minifier"],
+    optional = true,
+}
+cobalt-config = { version = "=0.19.9", optional = true }
 clap = { version = "4.6.7", features = ["derive"] }
+pagefind = { version = "=1.5.2", default-features = false, optional = true }
 pulldown-cmark = "=0.13.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
 syntect = { version = "=5.2.0", default-features = false, features = ["default-fancy"] }
 thiserror = "2.0.21"
 percent-encoding = "=2.3.2"
+tokio = {
+    version = "1",
+    features = ["rt-multi-thread", "fs", "time", "macros", "sync", "io-util"],
+    optional = true,
+}
 url = "=2.5.8"
 yaml-rust2 = "=0.13.0"
+
+[features]
+default = ["bundled-build"]
+bundled-build = ["dep:cobalt-bin", "dep:cobalt-config", "dep:pagefind", "dep:tokio"]
 
 [dev-dependencies]
 sha2 = "0.10.9"

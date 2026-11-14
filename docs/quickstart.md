@@ -2,7 +2,7 @@
 
 ## Build a site as a consumer
 
-Install the local candidate as described in [Install](../install/), and make sure `akibiyori`, Cobalt 0.20.4 and Pagefind 1.5.2 resolve from your shell. Copy the complete `examples/starter-site/` directory from a checkout or extracted package to a fresh `weather-docs` directory **outside the Akibiyori checkout**:
+Install the local candidate as described in [Install](../install/). Copy the complete `examples/starter-site/` directory from a checkout or extracted package to a fresh `weather-docs` directory **outside the Akibiyori checkout**. The default next-candidate build uses bundled engines; explicitly supplied `--cobalt` or `--pagefind` paths select external tools:
 
 ```sh
 cp -R /path/to/akibiyori/examples/starter-site /path/to/weather-docs
@@ -38,7 +38,7 @@ Open <http://127.0.0.1:8000/weather-docs/>. Keep `site/` as the server root: `si
 
 ### Generate Cobalt source directly
 
-`generate` writes source only; it does not run Cobalt or Pagefind. To stage assets before the real Cobalt copy step, from the starter directory run:
+`generate` writes source only; it does not run either build engine. This manual Cobalt route uses the separately installed Cobalt and Pagefind executables. A normal next-candidate `akibiyori build` uses bundled engines and needs neither executable. To stage assets before the manual copy step, from the starter directory run:
 
 ```sh
 akibiyori generate --config config.json --output target/manual-build/source
@@ -47,7 +47,7 @@ cp -R assets target/manual-build/source/assets
 pagefind --site target/manual-build/site
 ```
 
-Cobalt mirrors non-page source files into its destination. Pagefind indexes the built HTML and its labels; this does not claim to index CSV or other file contents. Generated source is disposable: edit the original files under `content/` and `assets/`, then generate into a new output. To rebuild after changing content, use a fresh path such as `target/local-build-v2`; the CLI accepts an absent or empty output directory, and a later native failure may leave partial output. Inspect and remove only a directory you can prove this task owns; never use a blanket cleanup command.
+Cobalt mirrors non-page source files into its destination. Pagefind indexes the built HTML and its labels; this does not claim to index CSV or other file contents. Generated source is disposable: edit the original files under `content/` and `assets/`, then generate into a new output. To rebuild after changing content, use a fresh path such as `target/local-build-v2`; the CLI accepts an absent or empty output directory, and a later engine failure may leave partial output. Inspect and remove only a directory you can prove this task owns; never use a blanket cleanup command.
 
 ### Rebuild after editing a page
 
@@ -60,7 +60,7 @@ cp -R assets target/local-build-v2/site/assets
 python3 -m http.server 8000 --bind 127.0.0.1 --directory target/local-build-v2/site
 ```
 
-Open <http://127.0.0.1:8000/> to preview the new output, then stop the server with Ctrl+C. The new build leaves the previous output unchanged. Always edit the original source and choose an absent or intentionally empty output; partial native failures need inspection rather than blanket deletion.
+Open <http://127.0.0.1:8000/> to preview the new output, then stop the server with Ctrl+C. The new build leaves the previous output unchanged. Always edit the original source and choose an absent or intentionally empty output; partial engine failures need inspection rather than blanket deletion.
 
 Use one visible H1 per page. This starter has no authored frontmatter; if adding frontmatter, use one complete leading `---` block. Akibiyori strips it and emits its own complete Cobalt metadata with `templated: false`. Use route-relative links rather than source filenames or localhost URLs so navigation keeps working under the prefix. The authored Markdown is trusted site source; do not place untrusted input in it. See [Author Markdown](../authoring/) and [Configure a site](../configuration/) for the complete rules.
 
@@ -68,13 +68,13 @@ Use one visible H1 per page. This starter has no authored frontmatter; if adding
 
 ## Build Akibiyori's project docs
 
-After installing the [build prerequisites](../install/), build these docs from the repository root:
+From the repository root, build these docs with the default bundled engines:
 
 ```sh
 make docs
 ```
 
-Make finds `cobalt` and `pagefind` on `PATH` by default. The generated Cobalt project is in `target/project-docs-build/source`; the finished site is in `target/project-docs-build/site`. Preview with Python 3:
+The generated Cobalt project is in `target/project-docs-build/source`; the finished site is in `target/project-docs-build/site`. Preview with Python 3:
 
 ```sh
 python3 -m http.server 8000 --bind 127.0.0.1 --directory target/project-docs-build/site
@@ -94,7 +94,7 @@ The leading path is the URL prefix, so `/docs/` becomes `/akibiyori-docs/docs/`.
 python3 -m http.server 8000 --bind 127.0.0.1 --directory target/project-docs-prefix-build/site
 ```
 
-Open <http://127.0.0.1:8000/akibiyori-docs/docs/>. For example, `site/akibiyori-docs/docs/index.html` maps to that URL when the containing `site/` directory is the server root. See the [project Docs overview](../) and [Build and maintain](../maintenance/) for the full output mapping and explanation. The [installation guide](../install/) lists native build prerequisites. Nondefault executable paths are covered in [Build and maintain](../maintenance/).
+Open <http://127.0.0.1:8000/akibiyori-docs/docs/>. For example, `site/akibiyori-docs/docs/index.html` maps to that URL when the containing `site/` directory is the server root. See the [project Docs overview](../) and [Build and maintain](../maintenance/) for the full output mapping and explanation. The [installation guide](../install/) explains external-tool overrides.
 
 ## Build the Observatory tutorial
 
@@ -105,7 +105,7 @@ make example
 make example-prefix
 ```
 
-The root output is `target/example/observatory-build/site`; the prefix output is `target/example/observatory-prefix-build/site` and uses `/akibiyori-test`. In the prefix output, `site/akibiyori-test/index.html` maps to `/akibiyori-test/` when `site/` is the server root. The recipe builds the actual Akibiyori CLI, then runs Cobalt and Pagefind; it makes no request to the example API.
+The root output is `target/example/observatory-build/site`; the prefix output is `target/example/observatory-prefix-build/site` and uses `/akibiyori-test`. In the prefix output, `site/akibiyori-test/index.html` maps to `/akibiyori-test/` when `site/` is the server root. The recipe builds the actual Akibiyori CLI and uses its bundled build engines by default; it makes no request to the example API.
 
 The site introduces the [Observatory tutorial API](../../reference/) and its [two operations](../../reference/operations/). To follow a complete schema path, read the [walkthrough](../reading-an-observation/), open the generated [ObservationEnvelope](../../reference/models/catalog/ObservationEnvelope/) model, and follow the links to the selected observation variant and `Calibration.calibration_epoch`. The page-local [search view](../../search/) uses the generated content's own index.
 
@@ -136,8 +136,7 @@ cp examples/observatory/config-theme-botanist.json "$botanist_site/config.json"
 cargo run --locked -- build \
   --config "$botanist_site/config.json" \
   --output "$botanist_site/root-build" \
-  --theme-mode demo \
-  --cobalt cobalt --pagefind pagefind
+  --theme-mode demo
 
 cargo run --locked -- build \
   --config "$botanist_site/config.json" \
@@ -153,4 +152,4 @@ The Theme control in this Demo offers Botanist Day and Botanist Night, and initi
 
 ## Deploy the generated notices
 
-Deploy the complete built site tree, including `licenses/akibiyori/`, so the generated first-party and third-party notice text travels with the pages and Pagefind files. For a prefixed site, keep the prefix directory and notices under that same `site/` root. Akibiyori does not download Cobalt or Pagefind at runtime; CSV and other attachment contents are not indexed. See [Dependencies and support](../dependencies/) for native tool, host and notice details. Keep separate provenance and license records for your own custom assets and themes.
+Deploy the complete built site tree, including `licenses/akibiyori/`, so the generated first-party and third-party notice text travels with the pages and Pagefind files. For a prefixed site, keep the prefix directory and notices under that same `site/` root. Akibiyori does not download build engines at runtime; CSV and other attachment contents are not indexed. See [Dependencies and support](../dependencies/) for engine, host and notice details. Keep separate provenance and license records for your own custom assets and themes.

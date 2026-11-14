@@ -5,7 +5,7 @@ Akibiyori generates Cobalt source and a static site from supplied OpenAPI contra
 ## Start with Akibiyori Docs
 
 - Read [Akibiyori Docs](docs/) to learn how to build the project documentation, use the native reader, and maintain a site.
-- [Install Akibiyori and its native tools](docs/install/).
+- [Install Akibiyori](docs/install/); default builds include their build engines.
 - Follow the [quick start](docs/quickstart/) to build a real local site.
 - Learn how to [author Markdown](docs/authoring/) and [configure a site](docs/configuration/).
 

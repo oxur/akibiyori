@@ -18,7 +18,7 @@ To use Akibiyori as a site author, start with the [consumer installation guide](
 ```sh
 akibiyori generate --config site.json --output cobalt-source [--base-path /docs]
 akibiyori build --config site.json --output build-root [--base-path /docs] \
-  [--cobalt cobalt] [--pagefind pagefind]
+  [--cobalt /path/to/cobalt] [--pagefind /path/to/pagefind]
 ```
 
 A configuration contains version `1`, a site title, contract identifiers and relative JSON or supported JSON-compatible YAML paths, authored Markdown paths/titles/routes, and navigation links. An optional `sidebar_groups` list supplies grouped links for the reference shell; when omitted, existing navigation is shown in one Documentation group. An authored page may opt into a document header with `document: { "description": "...", "source_url": "https://..." }`. With `document`, the config page title is rendered as the header h1, so the body should not repeat it. Without `document`, the title is metadata only and the authored Markdown body supplies its own visible heading. Description is plain text, and a source URL must be an absolute HTTP(S) URL with a non-empty authority and no whitespace, control characters or backslashes. The page shows a direct source link and a Copy Markdown action containing the title, description and authored Markdown. Pages without `document` keep their authored body and breadcrumb behavior. Unknown fields and versions fail. Routes preserve logical spelling and case; generated pages use mapped `index.html` targets, including dotted identifiers. Output paths are checked against generated CSS, JavaScript, font, icon and Pagefind assets. Local references resolve against resources declared in the supplied input; logical document identifiers do not authorize network fetching. Unresolved or unsupported reference forms fail before output. Literal example/default/extension JSON remains data. Reusable parameter, request-body and response aliases are resolved with cycle checks and source pointers. Path Item Object `$ref` expansion is unsupported and fails before output. Caller titles, content, contracts, labels and links remain caller-owned data.
@@ -32,9 +32,9 @@ akibiyori::build(&BuildOptions::new(config_path, output))
 
 `generate` returns a `GenerationReport` with authored, operation and model page counts plus presentation diagnostics. Inputs, route/reference validation and rendering finish before the first output write. Output must be absent or an empty real directory. A write-time filesystem failure can leave partial output.
 
-`build` writes `build-root/source/` and `build-root/site/`, then runs the supplied Cobalt and Pagefind executables. With `--base-path /docs`, it indexes only the served `site/docs/` subtree and applies the prefix once to generated links. Executable paths containing directory components resolve from the caller's working directory before Cobalt changes directories; bare names resolve through `PATH`.
+`build` writes `build-root/source/` and `build-root/site/`, then builds and indexes the served site. Cargo builds use the pinned Cobalt 0.20.4 and Pagefind 1.5.2 libraries by default, so site authors do not need those executables on `PATH`. With `--base-path /docs`, it indexes only the served `site/docs/` subtree and applies the prefix once to generated links. Supplying `--cobalt` or `--pagefind` selects that external executable for the named engine; paths with directory components resolve from the caller's working directory and bare names resolve through `PATH`.
 
-The build accepts Cobalt `0.20.4` and Pagefind `1.5.2`. Both versions and the fresh/empty output-root state are checked before source generation. Native failures can leave partial output; inspect it before removal. The build never deletes caller output and reports process stage, executable, status and stderr in typed errors.
+An empty `BuildOptions.cobalt` or `BuildOptions.pagefind` selects the bundled library when the default `bundled-build` feature is enabled. Nonempty fields preserve the existing `PathBuf` API and explicitly select external tools. Without default features, empty fields select `cobalt` and `pagefind` on `PATH`. Explicit external versions and the fresh/empty output-root state are checked before source generation. Later engine failures can leave partial output; inspect it before removal. The build never deletes caller output and reports the failing stage in typed errors. The registered 0.1.0-rc1 package remains the earlier external-tools candidate; bundled engines are unreleased next-candidate behavior.
 
 Generated `/search/` uses the bundled Pagefind UI with a small local adapter. Article/reference content is indexed while site chrome and the search page are excluded. Schema fields have stable fragment IDs, allowing field-level search results. Operation/model indexes remain available without JavaScript. The reference-first shell has grouped navigation, a right contents rail, breadcrumbs, a skip link, keyboard-visible focus, bounded reading width and local overflow for long tables and code; no blanket accessibility-conformance claim is made.
 
@@ -54,10 +54,10 @@ Sites can use the bundled Fumadocs or generic neutral-example theme, or provide 
 
 ## Development
 
-Rust 1.95 is the exercised toolchain and declared `rust-version`; no lower MSRV is claimed. The lockfile is committed. The package has no Node, npm, Python, Go, plugin framework, network lookup or async-runtime dependency.
+Rust 1.95 is the exercised toolchain and declared `rust-version`; no lower MSRV is claimed. The lockfile is committed. The default bundled build links Cobalt, Pagefind and a Tokio runtime; the library itself exposes a synchronous API and does not change the caller's runtime. The package has no Node, npm, Python, Go, plugin framework or runtime network lookup.
 
 - `make compile` checks the Rust package and creates the initial lockfile if needed.
-- `make check` runs formatting, locked check/clippy, docs and tests that invoke actual Cobalt and Pagefind. Set `COBALT` and `PAGEFIND` to installed executable paths when they are not on `PATH`.
+- `make check` runs formatting, locked check/clippy, docs and tests using the bundled engines by default; tests for explicit executable behavior use the actual Cobalt and Pagefind tools. Set `COBALT` and `PAGEFIND` to executable paths to select external tools.
 - `make example` builds the root example under `target/example/observatory-build/{source,site}`.
 - `make example-prefix` builds it beneath `/akibiyori-test` under `target/example/observatory-prefix-build/{source,site/akibiyori-test}`.
 - `make reference-example` builds the separate specimen under `target/example/fumadocs-reference-build/{source,site}`.
@@ -67,7 +67,7 @@ Rust 1.95 is the exercised toolchain and declared `rust-version`; no lower MSRV 
 - Example recipes remove prior output only when an adjacent ownership marker exists and the output is still a real directory. A failed partial build has no marker and needs inspection before manual cleanup.
 - `make clean-example` removes only marked example outputs.
 
-Cobalt and Pagefind are supplied by the build-tool owner; Akibiyori does not download them. The Pagefind 1.5.2 UI, CSS, JavaScript runtime and WASM data are generated from served pages by the supplied executable. `theme/js/akibiyori-mode.js`, `theme/js/akibiyori-search.js` and `theme/js/akibiyori-reading.js` are the handwritten browser adapters maintained with the native output contract. The mode adapter reads the site's scoped visitor preference and current System color preference, updates the effective Light/Dark root mode, and synchronizes the native select on persisted page restoration. Search is local to the generated index and makes no API calls. The bounded asset inventory is not a vulnerability-free or zero-JavaScript claim.
+The Pagefind 1.5.2 UI, CSS, JavaScript runtime and WASM data are generated from served pages by the bundled library or an explicitly selected executable. `theme/js/akibiyori-mode.js`, `theme/js/akibiyori-search.js` and `theme/js/akibiyori-reading.js` are the handwritten browser adapters maintained with the generated output contract. The mode adapter reads the site's scoped visitor preference and current System color preference, updates the effective Light/Dark root mode, and synchronizes the native select on persisted page restoration. Search is local to the generated index and makes no API calls. The bounded asset inventory is not a vulnerability-free or zero-JavaScript claim.
 
 ## Scope limits
 

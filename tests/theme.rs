@@ -98,7 +98,9 @@ fn theme_file(path: &Path, text: &str) {
 }
 
 fn native_program(variable: &str, fallback: &str) -> PathBuf {
-    std::env::var_os(variable).map_or_else(|| fallback.into(), PathBuf::from)
+    std::env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| fallback.into(), PathBuf::from)
 }
 
 #[derive(Clone, Copy)]

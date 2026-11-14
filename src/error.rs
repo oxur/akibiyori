@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-/// Failures reported by configuration loading and documentation generation.
+/// Failures reported by generation and complete site builds.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -72,6 +72,14 @@ pub enum Error {
         status: String,
         /// Captured standard error.
         stderr: String,
+    },
+    /// A bundled native build engine failed during a named build stage.
+    #[error("bundled build engine failed during {stage}: {message}")]
+    BundledBuild {
+        /// Build stage being executed.
+        stage: &'static str,
+        /// Contextual engine or runtime failure.
+        message: String,
     },
 }
 

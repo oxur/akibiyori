@@ -131,8 +131,8 @@ elif [ -e "$marker" ] || [ -L "$marker" ]; then
 fi
 
 : "${AKIBIYORI:?set AKIBIYORI to the real built Akibiyori executable}"
-: "${COBALT:=cobalt}"
-: "${PAGEFIND:=pagefind}"
+: "${COBALT:=}"
+: "${PAGEFIND:=}"
 : "${SHOWCASE_MANIFEST:=$repo_root/akibiyori-showcase.json}"
 [ -x "$AKIBIYORI" ] || {
   printf 'Akibiyori executable is not executable: %s\n' "$AKIBIYORI" >&2

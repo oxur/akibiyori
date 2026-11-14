@@ -1,6 +1,8 @@
 //! Generate deterministic Cobalt source pages from OpenAPI documents and Markdown.
 
 mod build;
+#[cfg(feature = "bundled-build")]
+mod bundled_build;
 mod config;
 mod error;
 mod examples;

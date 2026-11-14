@@ -1,6 +1,6 @@
 # Dependencies and support
 
-Akibiyori builds with a pinned Rust dependency graph and two separately installed native tools. The maintainers and Akibiyori contributors review these inputs when preparing each release and when updating a tool or bundled resource.
+Akibiyori builds with a pinned Rust dependency graph. This unreleased next-candidate source links the pinned Cobalt and Pagefind Rust libraries by default; explicit executable overrides remain available. The registered 0.1.0-rc1 candidate still uses separately installed native tools. The maintainers and Akibiyori contributors review these inputs when preparing each release and when updating an engine or bundled resource.
 
 ## Supported build hosts
 
@@ -17,17 +17,21 @@ The workflow checks the archive SHA-256 values before extracting the named Cobal
 
 ## Rust dependencies and security review
 
-The direct Rust dependencies are declared in `Cargo.toml` and resolved by `Cargo.lock`. The generator uses Ammonia 4.2.5 for its fixed HTML allowlist, pulldown-cmark 0.13.6 for Markdown, Syntect 5.2.0 for bounded code highlighting, and yaml-rust2 0.13.0 for supported YAML input. Cargo Audit checks the locked Rust graph against the RustSec advisory database; it does not scan native executables, browser bundles or every possible use of a dependency.
+The direct Rust dependencies are declared in `Cargo.toml` and resolved by `Cargo.lock`. The generator uses Ammonia 4.2.5 for its fixed HTML allowlist, pulldown-cmark 0.13.6 for Markdown, Syntect 5.2.0 for bounded code highlighting, and yaml-rust2 0.13.0 for supported YAML input. The default `bundled-build` feature adds cobalt-bin 0.20.4, cobalt-config 0.19.9, Pagefind 1.5.2 and Tokio 1 for the owned worker runtime. Cobalt is dual MIT/Apache-2.0; Pagefind is MIT. Cargo Audit checks the locked Rust graph against the RustSec advisory database; it does not scan native executables, browser bundles or every possible use of a dependency.
 
 The dated package-candidate scan used cargo-audit 0.23.0 and RustSec database commit `4ef2df8e806a65e2f1ecc14f56f51249062b23d6` (2026-11-13). It found no vulnerability in the 150-package graph. It reported two unmaintained transitive crates through Syntect: bincode 1.3.3 (RUSTSEC-2025-0141) and yaml-rust 0.4.5 (RUSTSEC-2024-0320). Akibiyori calls Syntect for syntax highlighting and does not directly call either crate; the supported YAML reader uses yaml-rust2. These warnings remain visible for maintainer review and are not suppressed or treated as resolved.
 
+That dated result covers the earlier 0.1.0-rc1 dependency graph, not this next-candidate graph with the bundled engines. `cargo-audit` was not installed in the local implementation environment, so no current RustSec result is claimed for the expanded graph. Run `cargo audit` with a refreshed advisory database before release and record any new advisories or maintenance warnings.
+
 The earlier locked Ammonia 4.2.4 version appeared in RUSTSEC-2026-0533; the candidate updates that direct pin to upstream 4.2.5. The current Markdown sanitizer has a fixed explicit tag allowlist that excludes the advisory's raw-text gadget tags and removes SVG and MathML elements. This is a bounded applicability observation, not proof that every caller input is harmless or a substitute for keeping the dependency updated.
 
-## Native tools and generated browser assets
+## Build engines and generated browser assets
 
-Install Cobalt 0.20.4 and Pagefind 1.5.2 from their supported upstream releases as described in [Install](../install/). Akibiyori verifies the exact versions and does not download them. The CI workflow downloads the corresponding official archive for each runner, checks its recorded SHA-256, and extracts only the required executable.
+Default builds use the Cobalt and Pagefind libraries and do not preflight executables. A nonempty `BuildOptions` path or CLI option selects the external executable route; those tools are checked against Cobalt 0.20.4 and Pagefind 1.5.2 before generation writes. With `--no-default-features`, an empty path resolves the corresponding command name through `PATH`. The existing CI workflow still exercises external tools from its pinned official archives; this local next-candidate change does not assert hosted CI results.
 
-Pagefind creates the site's local search JavaScript, CSS and WebAssembly data from the built HTML. The selected interface and browser/build components are recorded in the public source file `theme/vendor/pagefind-provenance.json`: Pagefind 1.5.2, Svelte 4.2.20, bcp-47 2.1.0, is-alphabetical 2.0.1, is-alphanumerical 2.0.1, is-decimal 2.0.1, adequate-little-templates 1.0.2 and mark.js 8.11.1. Akibiyori's own browser adapters are vanilla JavaScript under `theme/js/`. The selected browser dependency notices do not describe the Rust dependency graph and do not claim a complete source audit of all transitive WebAssembly code.
+The bundled Pagefind API bypasses its documented CLI config-file and ordinary `PAGEFIND_*` option layers. Pagefind 1.5.2 still reads its upstream unstable `PAGEFIND_UNSTABLE_INDEX_CHUNK_SIZE` environment variable through that API. Akibiyori does not modify the process environment to suppress it.
+
+Pagefind creates the site's local search JavaScript, CSS and WebAssembly data from the built HTML. The selected interface and browser/build components are recorded in the public source file `theme/vendor/pagefind-provenance.json`: Pagefind 1.5.2, Svelte 4.2.20, bcp-47 2.1.0, is-alphabetical 2.0.1, is-alphanumerical 2.0.1, is-decimal 2.0.1, adequate-little-templates 1.0.2 and mark.js 8.11.1. Akibiyori's own browser adapters are vanilla JavaScript under `theme/js/`. The selected browser dependency notices describe emitted browser assets, separate from the linked Rust dependency graph, and do not claim a complete source audit of all transitive WebAssembly code.
 
 First-party and third-party license texts are retained in the package and emitted byte-for-byte into each generated Cobalt source tree under `licenses/akibiyori/`. The [complete third-party notice text](../../licenses/akibiyori/THIRD_PARTY_NOTICES.txt) and the corresponding `vendor/`, `pacific/` and `examples/` texts travel with the completed site. This preserves the generic `/licenses/` route for a site's own content. Authors remain responsible for records and notices for their own custom assets and themes.
 

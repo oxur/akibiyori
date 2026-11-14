@@ -11,6 +11,29 @@ fn example_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory")
 }
 
+#[cfg(not(feature = "bundled-build"))]
+#[test]
+fn no_default_features_resolves_empty_cli_engine_selections_through_path() {
+    let temp = TempDir::new().expect("external-tool build root");
+    let output = temp.path().join("build");
+    let result = Command::new(env!("CARGO_BIN_EXE_akibiyori"))
+        .current_dir(temp.path())
+        .args(["build", "--config"])
+        .arg(example_root().join("config.json"))
+        .args(["--output"])
+        .arg(&output)
+        .output()
+        .expect("run CLI with default external command selections");
+
+    assert!(
+        result.status.success(),
+        "no-default external build failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(output.join("site/index.html").is_file());
+    assert!(output.join("site/pagefind/pagefind-entry.json").is_file());
+}
+
 fn generate_example(config: &str, output: &Path) -> akibiyori::GenerationReport {
     generate(&example_root().join(config), output, "")
         .expect("Observatory example generation succeeds")
@@ -226,7 +249,9 @@ fn run_cli(config: &Path, output: &Path) -> std::process::Output {
 }
 
 fn native_program(name: &str, fallback: &str) -> PathBuf {
-    std::env::var_os(name).map_or_else(|| PathBuf::from(fallback), PathBuf::from)
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(fallback), PathBuf::from)
 }
 
 fn assert_site_routes_exist(site: &Path, manifest: &Value) {

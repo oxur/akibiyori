@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — next candidate (not in registry 0.1.0-rc1)
+
+### Added
+
+- Default Cargo builds use pinned Cobalt and Pagefind Rust libraries, so complete site builds do not require separately installed executables.
+- External executable paths remain explicit overrides; disabling default features restores `cobalt` and `pagefind` PATH selection.
+- The synchronous library build supports callers that already have a Tokio runtime by running Pagefind in an owned worker thread and runtime.
+
+### Updated
+
+- Documented the new optional engine dependencies and their effect on the default Rust dependency graph.
+- Kept generation-only use independent of the bundled build engines.
+
+This next-candidate behavior is present only in this source tree. The published 0.1.0-rc1 package remains unchanged and still requires the native executables for site builds.
+
 ## 0.1.0-rc1 — Pre-release (2026-11-13)
 
 ### Added

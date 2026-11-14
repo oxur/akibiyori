@@ -2,7 +2,7 @@
 
 ## Keep builds reproducible
 
-The repository's `Cargo.lock` pins the Rust dependency graph. Use `--locked` for local install or build commands. Install the [native build prerequisites](../install/), including Cobalt 0.20.4 and Pagefind 1.5.2. Akibiyori does not fetch either tool or make requests to the example endpoints; each built site has its own generated search index. Make defaults `COBALT` to `cobalt` and `PAGEFIND` to `pagefind`, resolved from `PATH`. When a nondefault executable is needed, pass its path for that command, for example `COBALT=/opt/tools/cobalt PAGEFIND=/opt/tools/pagefind make docs`; this is an optional override, not part of the normal build.
+The repository's `Cargo.lock` pins the Rust dependency graph. Use `--locked` for local install or build commands. The default build uses bundled Cobalt 0.20.4 and Pagefind 1.5.2 libraries; external executables are optional overrides. Akibiyori does not fetch tools or make requests to the example endpoints; each built site has its own generated search index. Make leaves `COBALT` and `PAGEFIND` empty by default so the CLI selects bundled engines. To exercise external tools, set their paths for that command, for example `COBALT=/opt/tools/cobalt PAGEFIND=/opt/tools/pagefind make docs`.
 
 `make example`, `make planets-example`, `make kubernetes-example`, and `make petstore-example` exercise the four public demos. Each has a `-prefix` variant. `make docs` builds the project documentation alone; `make demo-site` assembles the project docs and all four demos. Add `-prefix` to the hub targets to build beneath `/akibiyori-docs`.
 
@@ -27,7 +27,7 @@ target/project-docs-prefix-build/
             └── index.html
 ```
 
-Akibiyori generates the files under `source/`. Cobalt reads that directory and writes the finished pages and assets into `site/`; Pagefind then indexes the served site directory. These are successive pipeline stages, not two separate websites to publish. The deployable tree is `site/`. Keeping `source/` lets you inspect or reuse the generated Cobalt project separately from its final HTML—for example, to examine the generated configuration and Markdown or to run Cobalt again while adjusting its project files.
+Akibiyori generates the files under `source/`. The selected Cobalt engine reads that directory and writes the finished pages and assets into `site/`; the selected Pagefind engine then indexes the served site directory. These are successive pipeline stages, not two separate websites to publish. The deployable tree is `site/`. Keeping `source/` lets you inspect or reuse the generated Cobalt project separately from its final HTML—for example, to examine the generated configuration and Markdown or to run Cobalt again while adjusting its project files.
 
 The file-to-URL mapping shows which directory belongs at the server root:
 
@@ -70,8 +70,8 @@ Before updating an example, check its pinned source, contract route counts, lice
 
 ## Refresh dependencies, native tools and notices
 
-The [Dependencies and support](../dependencies/) guide records the RustSec review, supported CI host matrix, pinned Cobalt/Pagefind archives and selected Pagefind browser components. Maintainers and Akibiyori contributors own review at each dependency change and release; the workflow runs on pushes, pull requests and manual dispatch, without a scheduled scan.
+The [Dependencies and support](../dependencies/) guide records the RustSec review, supported CI host matrix, pinned engine libraries and external-tool archives, and selected Pagefind browser components. Maintainers and Akibiyori contributors own review at each dependency change and release; the workflow runs on pushes, pull requests and manual dispatch, without a scheduled scan.
 
 When updating a native tool, verify its official release archive URL, checksum and member path, then update the CI pin and support documentation together. For Rust dependencies, inspect the current Cargo.lock with the real RustSec database and examine each reported dependency chain; retain warnings that are not resolved and do not blanket-ignore them. When a Pagefind or browser component changes, verify the upstream lockfile, package integrity, license bytes, provenance and copied output path before replacing its notice.
 
-Generated sites include the complete `licenses/akibiyori/` notice tree. Deploy the entire completed `site/`, including that directory and the applicable URL-prefix subtree. A custom theme or author-owned asset has its own license and provenance responsibilities. Akibiyori does not fetch native tools at runtime, and Pagefind indexes built HTML rather than arbitrary CSV, PDF or other downloads.
+Generated sites include the complete `licenses/akibiyori/` notice tree. Deploy the entire completed `site/`, including that directory and the applicable URL-prefix subtree. A custom theme or author-owned asset has its own license and provenance responsibilities. Akibiyori does not fetch tools at runtime, and Pagefind indexes built HTML rather than arbitrary CSV, PDF or other downloads.

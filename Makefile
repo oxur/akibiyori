@@ -1,7 +1,7 @@
 CARGO ?= cargo
 export CARGO_TARGET_DIR := target/observatory-public
-COBALT ?= cobalt
-PAGEFIND ?= pagefind
+COBALT ?=
+PAGEFIND ?=
 EXAMPLE_ROOT := examples/observatory
 EXAMPLE_OUTPUT := target/example/observatory-build
 EXAMPLE_MARKER := target/example/observatory-build.owned
