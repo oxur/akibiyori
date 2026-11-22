@@ -174,9 +174,9 @@ impl ProtectedInputPolicy {
         self.reject_output_path(&physical, label)
     }
 
-    /// Check a confined input without resolving through a forbidden link.
-    /// The existing trusted reader will reject such a link; this method only
-    /// ensures that the authored spelling itself is outside managed output.
+    /// Authorize the current trusted root before checking confined children.
+    /// Root directory aliases are permitted outside managed output; relative
+    /// child links remain the trusted reader's forbidden boundary.
     pub(crate) fn check_confined(
         &self,
         root: &Path,
@@ -185,21 +185,12 @@ impl ProtectedInputPolicy {
     ) -> Result<(), Error> {
         let mut path = absolute_normalized(root)?;
         self.reject_output_path(&path, label)?;
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(()),
-            Ok(metadata) => {
-                let physical = path
-                    .canonicalize()
-                    .map_err(|error| Error::read(&path, error))?;
-                self.reject_output_path(&physical, label)?;
-                if !metadata.is_dir() {
-                    return Ok(());
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.check_allowed(&path, label)?;
-                return Ok(());
-            }
+        let physical_root = resolve_prospective(&path)?;
+        self.reject_output_path(&physical_root, label)?;
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(Error::read(&path, error)),
         }
         let components = relative.components().collect::<Vec<_>>();

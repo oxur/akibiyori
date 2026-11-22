@@ -211,6 +211,62 @@ fn wait_event(receiver: &PreviewEvents, predicate: impl Fn(&PreviewEvent) -> boo
     }
 }
 
+fn metadata_brief(path: &Path) -> String {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let kind = if metadata.file_type().is_symlink() {
+                "symlink"
+            } else if metadata.is_file() {
+                "file"
+            } else if metadata.is_dir() {
+                "directory"
+            } else {
+                "other"
+            };
+            format!("{kind}:{}", metadata.len())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing".into(),
+        Err(error) => format!("unavailable:{}", error.kind()),
+    }
+}
+
+/// Bounded output-path metadata for diagnosing an incomplete retry build.
+/// This deliberately does not read or hash generated payload files.
+fn preview_progress(output_root: &Path) -> String {
+    let state = output_root.join(".akibiyori-preview-state");
+    let generations = state.join("generations");
+    let mut snapshot = format!(
+        "heads={}; generations={}",
+        metadata_brief(&state.join("heads.json")),
+        metadata_brief(&generations)
+    );
+    let Ok(entries) = fs::read_dir(&generations) else {
+        return snapshot;
+    };
+    for entry in entries.take(4).flatten() {
+        let generation = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&generation) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let build = generation.join("build");
+        let site = build.join("site");
+        snapshot.push_str(&format!(
+            "; generation={}:marker={},source={},site={},index.html={},pagefind={},large.bin={}",
+            entry.file_name().to_string_lossy(),
+            metadata_brief(&generation.join(".generation.json")),
+            metadata_brief(&build.join("source")),
+            metadata_brief(&site),
+            metadata_brief(&site.join("index.html")),
+            metadata_brief(&site.join("pagefind")),
+            metadata_brief(&site.join("assets/large.bin")),
+        ));
+    }
+    snapshot
+}
+
 struct PreviewEvents {
     receiver: mpsc::Receiver<PreviewEvent>,
     completion: Arc<Mutex<Option<Option<String>>>>,
@@ -984,6 +1040,122 @@ fn real_theme_contract_atomic_config_and_asset_inputs_rebuild_over_http() {
         matches!(event, PreviewEvent::Rebuilt { .. })
     });
     service.stop().expect("service stopped cleanly");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_service_rebuilds_css_changed_through_authorized_theme_root_alias() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().expect("preview fixture root");
+    let project = temp.path().join("P");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/observatory"),
+        &project,
+    );
+    let stylesheet = project.join("themes/neutral-example/overrides.css");
+    let initial_css = fs::read(&stylesheet).expect("read public theme stylesheet");
+    let updated_css = b"/* edited through unchanged config-root alias */\n";
+    let config = project.join("config-theme.json");
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    // Real-root control uses the same public theme and output-independent
+    // content before the aliased-root observation begins.
+    let control = ServeOptions::new(BuildOptions::new(
+        &config,
+        temp.path().join("preview-real-root"),
+    ))
+    .with_address(address);
+    let control_output = temp.path().join("preview-real-root");
+    let (control_service, control_events) = RunningPreview::start(control);
+    let control_ready = match control_events.recv_timeout(Duration::from_secs(90)) {
+        Ok(event) => event,
+        Err(error) => {
+            let completion_before_cancel = control_events.completion_description();
+            let progress_before_cancel = preview_progress(&control_output);
+            let stop_after_cancel = control_service.stop();
+            panic!(
+                "real-root control did not reach Ready ({error}); completion before cancel: {completion_before_cancel}; output progress before cancel: {progress_before_cancel}; stop result after cancellation/join: {stop_after_cancel:?}"
+            );
+        }
+    };
+    let control_address = match control_ready {
+        PreviewEvent::Ready { address, .. } => address,
+        other => panic!("expected real-root Ready, got {other:?}"),
+    };
+    let (control_headers, control_css) =
+        request(control_address, "/themes/neutral-example/styles.css", "GET");
+    assert!(
+        control_headers.starts_with("HTTP/1.1 200"),
+        "{control_headers}"
+    );
+    assert_eq!(control_css, initial_css);
+    fs::write(&stylesheet, updated_css).expect("edit real-root control stylesheet");
+    wait_event(&control_events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (control_updated_headers, control_updated_css) =
+        request(control_address, "/themes/neutral-example/styles.css", "GET");
+    assert!(
+        control_updated_headers.starts_with("HTTP/1.1 200"),
+        "{control_updated_headers}"
+    );
+    assert_eq!(control_updated_css, updated_css);
+    control_service
+        .stop()
+        .expect("real-root control stopped cleanly");
+    fs::write(&stylesheet, &initial_css).expect("restore original before alias control");
+
+    let current = temp.path().join("CURRENT");
+    symlink(&project, &current).expect("create authorized current-root alias");
+    let current_target = fs::read_link(&current).expect("record unchanged alias target");
+    let alias_output = temp.path().join("preview-current-root");
+    let options = ServeOptions::new(BuildOptions::new(
+        current.join("config-theme.json"),
+        alias_output.clone(),
+    ))
+    .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, events) = RunningPreview::start(options);
+    let ready = match events.recv_timeout(Duration::from_secs(90)) {
+        Ok(event) => event,
+        Err(error) => {
+            let completion_before_cancel = events.completion_description();
+            let progress_before_cancel = preview_progress(&alias_output);
+            let stop_after_cancel = service.stop();
+            panic!(
+                "aliased-root preview did not reach Ready ({error}); completion before cancel: {completion_before_cancel}; output progress before cancel: {progress_before_cancel}; stop result after cancellation/join: {stop_after_cancel:?}"
+            );
+        }
+    };
+    let address = match ready {
+        PreviewEvent::Ready { address, .. } => address,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    let (initial_headers, served_initial) =
+        request(address, "/themes/neutral-example/styles.css", "GET");
+    assert!(
+        initial_headers.starts_with("HTTP/1.1 200"),
+        "{initial_headers}"
+    );
+    assert_eq!(served_initial, initial_css);
+
+    fs::write(&stylesheet, updated_css).expect("edit only the physical stylesheet");
+    assert_eq!(
+        fs::read_link(&current).expect("read alias after stylesheet edit"),
+        current_target,
+        "the directory alias stays unchanged while its outside child changes"
+    );
+    wait_event(&events, |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    let (updated_headers, served_updated) =
+        request(address, "/themes/neutral-example/styles.css", "GET");
+    assert!(
+        updated_headers.starts_with("HTTP/1.1 200"),
+        "{updated_headers}"
+    );
+    assert_eq!(served_updated, updated_css);
+    service.stop().expect("preview stopped cleanly");
 }
 
 #[cfg(unix)]
@@ -2965,9 +3137,10 @@ fn pinned_retired_generation_survives_stalled_peer_and_cancel_joins_after_peer_c
         .set_len(LARGE_RESPONSE_BYTES)
         .expect("size large response");
     let page = project.join("content/index.md");
+    let output_root = temp.path().join("preview");
     let options = ServeOptions::new(BuildOptions::new(
         project.join("config.json"),
-        temp.path().join("preview"),
+        output_root.clone(),
     ))
     .with_assets(assets)
     .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
@@ -3044,10 +3217,14 @@ fn pinned_retired_generation_survives_stalled_peer_and_cancel_joins_after_peer_c
     let (retry, retry_events) = RunningPreview::start(options);
     let retried = match retry_events.recv_timeout(Duration::from_secs(90)) {
         Ok(event) => event,
-        Err(error) => panic!(
-            "service lease was not released after response completion ({error}); result: {:?}",
-            retry.stop()
-        ),
+        Err(error) => {
+            let completion_before_cancel = retry_events.completion_description();
+            let progress_before_cancel = preview_progress(&output_root);
+            let stop_after_cancel = retry.stop();
+            panic!(
+                "retry did not reach Ready ({error}); completion before cancel: {completion_before_cancel}; output progress before cancel: {progress_before_cancel}; stop result after cancellation/join: {stop_after_cancel:?}"
+            );
+        }
     };
     assert!(matches!(retried, PreviewEvent::Ready { .. }));
     retry

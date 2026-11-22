@@ -1642,6 +1642,7 @@ fn materialize_input_graph(
             contribution
                 .discovery_errors
                 .insert(path, error.to_string());
+            add_rejected_confined_root(&mut contribution, protected_inputs, &normalized.root);
         } else {
             add_confined_declared_path(&mut contribution, &normalized.root, &normalized.relative)?;
         }
@@ -1830,25 +1831,94 @@ fn add_declared_path(graph: &mut InputGraph, path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Retain only the lexical link and its trusted parent when a confined root
+/// currently resolves into managed output. Never observe the rejected target.
+fn add_rejected_confined_root(
+    graph: &mut InputGraph,
+    protected_inputs: &ProtectedInputPolicy,
+    root: &Path,
+) {
+    let Ok(root) = absolute(root) else {
+        return;
+    };
+    if root.starts_with(protected_inputs.output_root()) {
+        return;
+    }
+    let mut prefix = PathBuf::new();
+    for component in root.components() {
+        prefix.push(component.as_os_str());
+        let Ok(metadata) = fs::symlink_metadata(&prefix) else {
+            continue;
+        };
+        if !metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(physical) = crate::input::resolve_prospective(&prefix) else {
+            continue;
+        };
+        if physical.starts_with(protected_inputs.output_root()) {
+            graph.files.insert(prefix.clone());
+            graph.no_follow.insert(prefix.clone());
+            add_safe_lexical_parent_watch(graph, &prefix);
+            return;
+        }
+    }
+}
+
 fn add_confined_declared_path(
     graph: &mut InputGraph,
     root: &Path,
     relative: &Path,
 ) -> Result<(), Error> {
     let mut prefix = absolute(root)?;
-    if fs::symlink_metadata(&prefix)
-        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-    {
-        add_watch_directory(graph, &prefix);
-    } else {
-        graph.files.insert(prefix.clone());
-        graph.no_follow.insert(prefix.clone());
-        graph.discovery_errors.insert(
-            prefix.clone(),
-            "confined input root must remain a real directory".into(),
-        );
-        add_safe_lexical_parent_watch(graph, &prefix);
-        return Ok(());
+    match fs::metadata(&prefix) {
+        Ok(metadata) if metadata.is_dir() => {
+            // The root is trusted, so directory aliases are allowed. Observe
+            // the authored spelling and link chain, then watch the physical
+            // directory whose children are actually read.
+            add_declared_path(graph, &prefix)?;
+            add_watch_directory(graph, &prefix);
+        }
+        Ok(_) => {
+            // A non-directory root is a repairable structural blocker. Keep a
+            // symlink root opaque so its referent is never hashed as a file.
+            if let Some(parent) = prefix.parent() {
+                add_declared_path(graph, parent)?;
+            }
+            graph.files.insert(prefix.clone());
+            graph.no_follow.insert(prefix.clone());
+            graph.discovery_errors.insert(
+                prefix.clone(),
+                "confined input root must remain a directory".into(),
+            );
+            add_safe_lexical_parent_watch(graph, &prefix);
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Missing roots (including dangling aliases) stay opaque and
+            // recover through the logical parent or any existing alias
+            // ancestors recorded by add_declared_path.
+            add_declared_path(graph, &prefix)?;
+            graph.files.insert(prefix.clone());
+            graph.no_follow.insert(prefix.clone());
+            graph
+                .discovery_errors
+                .insert(prefix.clone(), "confined input root is unavailable".into());
+            add_safe_lexical_parent_watch(graph, &prefix);
+            return Ok(());
+        }
+        Err(error) => {
+            if let Some(parent) = prefix.parent() {
+                add_declared_path(graph, parent)?;
+            }
+            graph.files.insert(prefix.clone());
+            graph.no_follow.insert(prefix.clone());
+            graph
+                .discovery_errors
+                .insert(prefix.clone(), error.kind().to_string());
+            add_safe_lexical_parent_watch(graph, &prefix);
+            return Ok(());
+        }
     }
     let components = relative.components().collect::<Vec<_>>();
     for (index, component) in components.iter().enumerate() {
@@ -3091,6 +3161,160 @@ mod tests {
         assert_eq!(
             fs::read(&outside_file).expect("outside target remains unchanged"),
             b"private stylesheet"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_directory_root_alias_reads_and_tracks_retargeted_outside_contents() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("confined root alias fixture");
+        let first = temp.path().join("outside-a");
+        let second = temp.path().join("outside-b");
+        fs::create_dir(&first).expect("create first authorized root");
+        fs::create_dir(&second).expect("create second authorized root");
+        fs::write(first.join("style.css"), b"body { color: navy; }\n")
+            .expect("write first stylesheet");
+        fs::write(second.join("style.css"), b"body { color: teal; }\n")
+            .expect("write replacement stylesheet");
+        let alias = temp.path().join("theme-root");
+        symlink(&first, &alias).expect("create authorized directory alias");
+        let policy =
+            test_policy(&temp.path().join("preview"), None).expect("bind preview output boundary");
+        let request = crate::input::ConfinedInput {
+            root: alias.clone(),
+            relative: PathBuf::from("style.css"),
+        };
+        let declarations = InputDeclarations {
+            confined: BTreeSet::from([request.clone()]),
+            ..InputDeclarations::default()
+        };
+
+        let initial = materialize_input_graph(&policy, declarations.clone(), declarations.clone())
+            .expect("materialize authorized aliased root");
+        let key = RequestKey::Confined(request.clone());
+        let first_physical = first.canonicalize().unwrap();
+        assert!(initial.files.contains(&alias));
+        assert!(initial.files.contains(&first_physical));
+        assert_eq!(
+            initial.measurements[&key].nodes[&alias]
+                .canonical
+                .as_deref(),
+            Some(first_physical.as_path())
+        );
+        assert!(
+            initial.watch_dirs.contains_key(&first_physical),
+            "watch the directory actually used by the confined reader"
+        );
+        assert_eq!(
+            crate::read_icon_input_with_policy(
+                &alias,
+                Path::new("style.css"),
+                "theme stylesheet",
+                Some(&policy),
+            )
+            .expect("read confined input through authorized root alias"),
+            b"body { color: navy; }\n"
+        );
+
+        fs::write(first.join("style.css"), b"body { color: olive; }\n")
+            .expect("edit content through unchanged alias");
+        let edited = materialize_input_graph(&policy, declarations.clone(), declarations.clone())
+            .expect("remeasure changed aliased input");
+        assert!(measurement_changed(&initial, &edited));
+        assert_eq!(
+            crate::read_icon_input_with_policy(
+                &alias,
+                Path::new("style.css"),
+                "theme stylesheet",
+                Some(&policy),
+            )
+            .expect("read edited content through alias"),
+            b"body { color: olive; }\n"
+        );
+
+        fs::remove_file(&alias).expect("remove original alias");
+        symlink(&second, &alias).expect("retarget alias to another authorized root");
+        let retargeted = materialize_input_graph(&policy, declarations.clone(), declarations)
+            .expect("remeasure retargeted alias");
+        assert!(measurement_changed(&edited, &retargeted));
+        assert!(
+            retargeted
+                .watch_dirs
+                .contains_key(&second.canonicalize().unwrap())
+        );
+        assert!(
+            !retargeted
+                .watch_dirs
+                .contains_key(&first.canonicalize().unwrap())
+        );
+        assert_eq!(
+            crate::read_icon_input_with_policy(
+                &alias,
+                Path::new("style.css"),
+                "theme stylesheet",
+                Some(&policy),
+            )
+            .expect("read through safely retargeted root alias"),
+            b"body { color: teal; }\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_directory_root_alias_into_output_is_opaque_before_reading() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("confined output alias fixture");
+        let output = temp.path().join("preview");
+        let generated = output.join("site");
+        fs::create_dir_all(&generated).expect("create managed generated site");
+        fs::write(generated.join("style.css"), b"generated content")
+            .expect("write generated stylesheet");
+        let alias = temp.path().join("theme-root");
+        symlink(&generated, &alias).expect("create alias into managed output");
+        let policy = test_policy(&output, None).expect("bind managed output");
+        let request = crate::input::ConfinedInput {
+            root: alias.clone(),
+            relative: PathBuf::from("style.css"),
+        };
+        let declarations = InputDeclarations {
+            confined: BTreeSet::from([request.clone()]),
+            ..InputDeclarations::default()
+        };
+        let graph = materialize_input_graph(&policy, declarations.clone(), declarations)
+            .expect("record rejected current output alias opaquely");
+
+        assert!(graph.files.contains(&alias));
+        assert!(graph.no_follow.contains(&alias));
+        assert!(!graph.files.iter().any(|path| path.starts_with(&output)));
+        assert!(
+            !graph
+                .watch_dirs
+                .keys()
+                .any(|path| path.starts_with(&output))
+        );
+        let key = RequestKey::Confined(request);
+        let measurement = &graph.measurements[&key];
+        assert!(
+            measurement
+                .errors
+                .values()
+                .any(|error| { error.contains("managed preview output") })
+        );
+        let alias_node = &measurement.nodes[&alias];
+        assert_eq!(alias_node.kind, super::NodeKind::Symlink);
+        assert_eq!(alias_node.canonical, None);
+        assert_eq!(alias_node.content_sha256, None);
+        assert!(
+            crate::read_icon_input_with_policy(
+                &alias,
+                Path::new("style.css"),
+                "theme stylesheet",
+                Some(&policy),
+            )
+            .is_err()
         );
     }
 
