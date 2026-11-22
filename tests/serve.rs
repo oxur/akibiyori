@@ -1076,14 +1076,25 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
         page_backup: std::path::PathBuf,
     }
 
+    enum InterruptOutcome {
+        AlreadyExited(ExitStatus),
+        Interrupted(ExitStatus),
+    }
+
     impl OwnedCli {
         fn child_mut(&mut self) -> &mut Child {
             self.child.as_mut().expect("owned CLI child is present")
         }
 
         fn interrupt_and_wait(&mut self) -> ExitStatus {
-            interrupt_child_and_wait(self.child_mut(), Duration::from_secs(10))
+            match interrupt_child_and_wait(self.child_mut(), Duration::from_secs(10))
                 .expect("owned CLI exits after SIGINT within the bound")
+            {
+                InterruptOutcome::AlreadyExited(status) => {
+                    panic!("owned CLI exited before targeted Ctrl-C: {status}")
+                }
+                InterruptOutcome::Interrupted(status) => status,
+            }
         }
     }
 
@@ -1111,9 +1122,12 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
         }
     }
 
-    fn interrupt_child_and_wait(child: &mut Child, timeout: Duration) -> Result<ExitStatus, ()> {
+    fn interrupt_child_and_wait(
+        child: &mut Child,
+        timeout: Duration,
+    ) -> Result<InterruptOutcome, ()> {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
+            Ok(Some(status)) => return Ok(InterruptOutcome::AlreadyExited(status)),
             Ok(None) => {}
             Err(_) => return Err(()),
         }
@@ -1124,7 +1138,7 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
         if !signal.success() {
             return Err(());
         }
-        wait_child(child, timeout)
+        wait_child(child, timeout).map(InterruptOutcome::Interrupted)
     }
 
     fn wait_child(child: &mut Child, timeout: Duration) -> Result<ExitStatus, ()> {
