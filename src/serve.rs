@@ -3286,14 +3286,26 @@ mod tests {
         let graph = materialize_input_graph(&policy, declarations.clone(), declarations)
             .expect("record rejected current output alias opaquely");
 
+        let bound_output = policy.output_root().to_path_buf();
         assert!(graph.files.contains(&alias));
         assert!(graph.no_follow.contains(&alias));
-        assert!(!graph.files.iter().any(|path| path.starts_with(&output)));
+        assert_eq!(graph.files, BTreeSet::from([alias.clone()]));
+        assert!(
+            !graph
+                .files
+                .iter()
+                .any(|path| path.starts_with(&bound_output))
+        );
         assert!(
             !graph
                 .watch_dirs
                 .keys()
-                .any(|path| path.starts_with(&output))
+                .any(|path| path.starts_with(&bound_output))
+        );
+        assert!(
+            graph
+                .watch_dirs
+                .contains_key(&temp.path().canonicalize().unwrap())
         );
         let key = RequestKey::Confined(request);
         let measurement = &graph.measurements[&key];
@@ -3307,6 +3319,16 @@ mod tests {
         assert_eq!(alias_node.kind, super::NodeKind::Symlink);
         assert_eq!(alias_node.canonical, None);
         assert_eq!(alias_node.content_sha256, None);
+        assert_eq!(
+            measurement.nodes.keys().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from([alias.clone()])
+        );
+        assert!(measurement.nodes.values().all(|node| {
+            node.canonical
+                .as_ref()
+                .is_none_or(|path| !path.starts_with(&bound_output))
+                && node.content_sha256.is_none()
+        }));
         assert!(
             crate::read_icon_input_with_policy(
                 &alias,
@@ -3315,6 +3337,92 @@ mod tests {
                 Some(&policy),
             )
             .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_terminal_child_link_is_opaque_then_repairs_to_real_file() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("confined terminal-link repair fixture");
+        let root = temp.path().join("project");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).expect("create trusted root");
+        fs::create_dir(&outside).expect("create outside referent parent");
+        let child = root.join("style.css");
+        let referent = outside.join("style.css");
+        let referent_bytes = b"outside target must stay opaque\n";
+        fs::write(&referent, referent_bytes).expect("write regular link referent");
+        symlink(&referent, &child).expect("create forbidden terminal child link");
+        let policy =
+            test_policy(&temp.path().join("preview"), None).expect("bind preview output boundary");
+        let request = crate::input::ConfinedInput {
+            root: root.clone(),
+            relative: PathBuf::from("style.css"),
+        };
+        let declarations = InputDeclarations {
+            confined: BTreeSet::from([request.clone()]),
+            ..InputDeclarations::default()
+        };
+        let key = RequestKey::Confined(request);
+
+        let blocked = materialize_input_graph(&policy, declarations.clone(), declarations.clone())
+            .expect("materialize forbidden terminal child link");
+        let blocked_measurement = &blocked.measurements[&key];
+        let blocked_child = &blocked_measurement.nodes[&child];
+        assert_eq!(blocked_child.kind, super::NodeKind::Symlink);
+        assert_eq!(blocked_child.canonical, None);
+        assert_eq!(blocked_child.content_sha256, None);
+        assert!(blocked_measurement.errors.contains_key(&child));
+        assert!(blocked.files.contains(&child));
+        assert!(blocked.no_follow.contains(&child));
+        assert!(!blocked.files.contains(&referent));
+        let outside_physical = outside.canonicalize().unwrap();
+        assert!(
+            !blocked
+                .watch_dirs
+                .keys()
+                .any(|path| path.starts_with(&outside_physical))
+        );
+        assert!(
+            crate::read_icon_input_with_policy(
+                &root,
+                Path::new("style.css"),
+                "theme stylesheet",
+                Some(&policy),
+            )
+            .is_err()
+        );
+
+        let real_bytes = b"repaired real child stylesheet\n";
+        fs::remove_file(&child).expect("remove forbidden child link");
+        fs::write(&child, real_bytes).expect("replace link with a real regular child");
+        let repaired = materialize_input_graph(&policy, declarations.clone(), declarations)
+            .expect("materialize repaired terminal child");
+        assert!(measurement_changed(&blocked, &repaired));
+        let repaired_measurement = &repaired.measurements[&key];
+        let repaired_child = &repaired_measurement.nodes[&child];
+        assert_eq!(repaired_child.kind, super::NodeKind::RegularFile);
+        let expected_hash: [u8; 32] = sha2::Sha256::digest(real_bytes).into();
+        assert_eq!(repaired_child.content_sha256, Some(expected_hash));
+        assert!(!repaired_measurement.errors.contains_key(&child));
+        assert!(!repaired.files.contains(&referent));
+        assert!(
+            !repaired
+                .watch_dirs
+                .keys()
+                .any(|path| path.starts_with(&outside_physical))
+        );
+        assert_eq!(
+            crate::read_icon_input_with_policy(
+                &root,
+                Path::new("style.css"),
+                "theme stylesheet",
+                Some(&policy),
+            )
+            .expect("read repaired regular child"),
+            real_bytes
         );
     }
 
