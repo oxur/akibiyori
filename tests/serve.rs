@@ -1082,27 +1082,18 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
         }
 
         fn interrupt_and_wait(&mut self) -> ExitStatus {
-            let child = self.child_mut();
-            let signal = Command::new("/bin/kill")
-                .args(["-INT", &child.id().to_string()])
-                .status()
-                .expect("send SIGINT only to this owned CLI child");
-            assert!(signal.success(), "targeted SIGINT was delivered");
-            wait_child(self.child_mut(), Duration::from_secs(10))
+            interrupt_child_and_wait(self.child_mut(), Duration::from_secs(10))
                 .expect("owned CLI exits after SIGINT within the bound")
         }
     }
 
     impl Drop for OwnedCli {
         fn drop(&mut self) {
-            if let Some(mut child) = self.child.take() {
-                let _ = Command::new("/bin/kill")
-                    .args(["-INT", &child.id().to_string()])
-                    .status();
-                if wait_child(&mut child, Duration::from_secs(2)).is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
+            if let Some(mut child) = self.child.take()
+                && interrupt_child_and_wait(&mut child, Duration::from_secs(2)).is_err()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
             }
             if fs::symlink_metadata(&self.config)
                 .is_ok_and(|metadata| metadata.file_type().is_fifo())
@@ -1118,6 +1109,22 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
                 let _ = fs::rename(&self.page_backup, &self.page);
             }
         }
+    }
+
+    fn interrupt_child_and_wait(child: &mut Child, timeout: Duration) -> Result<ExitStatus, ()> {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(_) => return Err(()),
+        }
+        let signal = Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .map_err(|_| ())?;
+        if !signal.success() {
+            return Err(());
+        }
+        wait_child(child, timeout)
     }
 
     fn wait_child(child: &mut Child, timeout: Duration) -> Result<ExitStatus, ()> {
@@ -1349,6 +1356,34 @@ fn owned_cli_primary_config_fifo_is_rejected_then_regular_repair_rebuilds() {
         "owned CLI exits 0 after targeted Ctrl-C: {status}"
     );
     cli.child.take();
+
+    let invalid_project = temp.path().join("invalid-project");
+    fs::create_dir_all(&invalid_project).expect("create invalid-input CLI fixture");
+    let invalid_config = invalid_project.join("config.json");
+    fs::write(&invalid_config, b"{").expect("write malformed config input");
+    let invalid_child = Command::new(env!("CARGO_BIN_EXE_akibiyori"))
+        .args(["build", "--config"])
+        .arg(&invalid_config)
+        .args(["--output"])
+        .arg(temp.path().join("invalid-output"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start actual CLI with malformed config");
+    let mut invalid_cli = OwnedCli {
+        child: Some(invalid_child),
+        config: invalid_config,
+        backup: invalid_project.join("config.backup.json"),
+        page: invalid_project.join("index.md"),
+        page_backup: invalid_project.join("index.backup.md"),
+    };
+    let invalid_status = wait_child(invalid_cli.child_mut(), Duration::from_secs(10))
+        .expect("actual CLI exits on malformed config within the bound");
+    assert!(
+        !invalid_status.success(),
+        "malformed config is rejected by actual CLI: {invalid_status}"
+    );
+    drop(invalid_cli);
 }
 
 #[cfg(unix)]
