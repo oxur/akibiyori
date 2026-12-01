@@ -2316,33 +2316,72 @@ fn apply_watches(
     next: &BTreeMap<PathBuf, DirectoryIdentity>,
     prior: &BTreeMap<PathBuf, DirectoryIdentity>,
 ) -> Result<BTreeMap<PathBuf, DirectoryIdentity>, Error> {
+    let retire: Vec<_> = prior
+        .iter()
+        .filter(|(path, identity)| next.get(*path) != Some(*identity))
+        .map(|(path, _)| path.clone())
+        .collect();
+
     let mut registered = prior.clone();
-    for (path, identity) in prior {
-        if next.get(path) != Some(identity) {
-            match watcher.unwatch(path) {
-                Ok(()) => {}
-                Err(error) if matches!(error.kind, notify::ErrorKind::WatchNotFound) => {}
-                Err(error) => return Err(native_watch_error("retire", path, error)),
-            }
-            registered.remove(path);
-        }
-    }
+    let mut add = Vec::new();
     for (path, identity) in next {
-        if registered.get(path) == Some(identity) {
+        if prior.get(path) == Some(identity) {
             continue;
         }
         if !fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
             continue;
         }
-        match watcher.watch(path, RecursiveMode::NonRecursive) {
+
+        add.push((path.clone(), identity.clone()));
+    }
+
+    if retire.is_empty() && add.is_empty() {
+        return Ok(registered);
+    }
+
+    let mut paths = watcher.paths_mut();
+    let mut primary_error = None;
+
+    for path in &retire {
+        match paths.remove(path) {
             Ok(()) => {
-                registered.insert(path.clone(), identity.clone());
+                registered.remove(path);
             }
-            Err(error) if expected_watch_race(&error) => {}
-            Err(error) => return Err(native_watch_error("watch", path, error)),
+            Err(error) if matches!(error.kind, notify::ErrorKind::WatchNotFound) => {
+                registered.remove(path);
+            }
+            Err(error) => {
+                primary_error = Some(native_watch_error("retire", path, error));
+                break;
+            }
         }
     }
-    Ok(registered)
+
+    if primary_error.is_none() {
+        for (path, identity) in &add {
+            match paths.add(path, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    registered.insert(path.clone(), identity.clone());
+                }
+                Err(error) if expected_watch_race(&error) => {}
+                Err(error) => {
+                    primary_error = Some(native_watch_error("watch", path, error));
+                    break;
+                }
+            }
+        }
+    }
+
+    let commit_error = paths.commit().err();
+    match (primary_error, commit_error) {
+        (None, None) => Ok(registered),
+        (Some(primary), None) => Err(primary),
+        (None, Some(commit)) => Err(native_watch_batch_commit_error(commit)),
+        (Some(primary), Some(commit)) => Err(Error::Invalid(format!(
+            "{primary}; additionally {}",
+            native_watch_batch_commit_message(&commit)
+        ))),
+    }
 }
 
 fn expected_watch_race(error: &notify::Error) -> bool {
@@ -2359,6 +2398,17 @@ fn native_watch_error(action: &str, path: &Path, error: notify::Error) -> Error 
         error.kind,
         error.paths
     ))
+}
+
+fn native_watch_batch_commit_error(error: notify::Error) -> Error {
+    Error::Invalid(native_watch_batch_commit_message(&error))
+}
+
+fn native_watch_batch_commit_message(error: &notify::Error) -> String {
+    format!(
+        "failed to commit preview input watch batch: {:?} (paths: {:?})",
+        error.kind, error.paths
+    )
 }
 
 fn hint_is_relevant(paths: &[PathBuf], graph: &InputGraph) -> bool {
