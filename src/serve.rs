@@ -2023,22 +2023,12 @@ fn add_watch_parent(graph: &mut InputGraph, path: &Path) {
 }
 
 fn add_watch_directory(graph: &mut InputGraph, path: &Path) {
-    let Ok(canonical) = path.canonicalize() else {
+    let Some(identity) = directory_identity(path) else {
         return;
     };
-    let Ok(metadata) = fs::metadata(&canonical) else {
-        return;
-    };
-    if !metadata.is_dir() {
-        return;
-    }
-    graph.watch_dirs.insert(
-        canonical.clone(),
-        DirectoryIdentity {
-            identity: metadata_identity(&metadata),
-            canonical,
-        },
-    );
+    graph
+        .watch_dirs
+        .insert(identity.canonical.clone(), identity);
 }
 
 fn collect_asset_tree(graph: &mut InputGraph, root: &Path) {
@@ -2311,77 +2301,259 @@ fn metadata_identity(metadata: &fs::Metadata) -> String {
     )
 }
 
+fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
+    let canonical = path.canonicalize().ok()?;
+    let metadata = fs::metadata(&canonical).ok()?;
+    metadata.is_dir().then(|| DirectoryIdentity {
+        identity: metadata_identity(&metadata),
+        canonical,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatchChange {
+    Remove(PathBuf),
+    Add(PathBuf, DirectoryIdentity),
+}
+
+impl WatchChange {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Remove(path) | Self::Add(path, _) => path,
+        }
+    }
+
+    fn action(&self) -> &'static str {
+        match self {
+            Self::Remove(_) => "retire",
+            Self::Add(_, _) => "watch",
+        }
+    }
+
+    fn to_path_op(&self) -> notify::PathOp {
+        match self {
+            Self::Remove(path) => notify::PathOp::unwatch(path),
+            Self::Add(path, _) => notify::PathOp::watch_non_recursive(path),
+        }
+    }
+
+    fn matches_path_op(&self, operation: &notify::PathOp) -> bool {
+        match (self, operation) {
+            (Self::Remove(expected), notify::PathOp::Unwatch(path)) => expected == path,
+            (Self::Add(expected, _), notify::PathOp::Watch(path, config)) => {
+                expected == path
+                    && config.recursive_mode() == RecursiveMode::NonRecursive
+                    && config.user_data().is_none()
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_to(&self, registered: &mut BTreeMap<PathBuf, DirectoryIdentity>) {
+        match self {
+            Self::Remove(path) => {
+                registered.remove(path);
+            }
+            Self::Add(path, identity) => {
+                registered.insert(path.clone(), identity.clone());
+            }
+        }
+    }
+}
+
+fn planned_watch_changes(
+    next: &BTreeMap<PathBuf, DirectoryIdentity>,
+    prior: &BTreeMap<PathBuf, DirectoryIdentity>,
+) -> Vec<WatchChange> {
+    let mut changes = prior
+        .iter()
+        .filter(|(path, identity)| next.get(*path) != Some(*identity))
+        .map(|(path, _)| WatchChange::Remove(path.clone()))
+        .collect::<Vec<_>>();
+
+    for (path, identity) in next {
+        if prior.get(path) == Some(identity)
+            || !fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
+        {
+            continue;
+        }
+        changes.push(WatchChange::Add(path.clone(), identity.clone()));
+    }
+    changes
+}
+
 fn apply_watches(
     watcher: &mut RecommendedWatcher,
     next: &BTreeMap<PathBuf, DirectoryIdentity>,
     prior: &BTreeMap<PathBuf, DirectoryIdentity>,
 ) -> Result<BTreeMap<PathBuf, DirectoryIdentity>, Error> {
-    let retire: Vec<_> = prior
-        .iter()
-        .filter(|(path, identity)| next.get(*path) != Some(*identity))
-        .map(|(path, _)| path.clone())
-        .collect();
+    let changes = planned_watch_changes(next, prior);
+    apply_watch_plan(watcher, &changes, prior)
+}
 
+fn apply_watch_plan(
+    watcher: &mut RecommendedWatcher,
+    changes: &[WatchChange],
+    prior: &BTreeMap<PathBuf, DirectoryIdentity>,
+) -> Result<BTreeMap<PathBuf, DirectoryIdentity>, Error> {
     let mut registered = prior.clone();
-    let mut add = Vec::new();
-    for (path, identity) in next {
-        if prior.get(path) == Some(identity) {
-            continue;
-        }
-        if !fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
-            continue;
-        }
+    let mut cursor = 0;
+    let mut tolerated_error = None;
 
-        add.push((path.clone(), identity.clone()));
-    }
+    while cursor < changes.len() {
+        let end = changes.len();
+        let submitted = changes[cursor..]
+            .iter()
+            .map(WatchChange::to_path_op)
+            .collect::<Vec<_>>();
+        let submitted_len = submitted.len();
 
-    if retire.is_empty() && add.is_empty() {
-        return Ok(registered);
-    }
-
-    let mut paths = watcher.paths_mut();
-    let mut primary_error = None;
-
-    for path in &retire {
-        match paths.remove(path) {
+        match watcher.update_paths(submitted) {
             Ok(()) => {
-                registered.remove(path);
-            }
-            Err(error) if matches!(error.kind, notify::ErrorKind::WatchNotFound) => {
-                registered.remove(path);
+                for change in &changes[cursor..end] {
+                    change.apply_to(&mut registered);
+                }
+                cursor = end;
             }
             Err(error) => {
-                primary_error = Some(native_watch_error("retire", path, error));
-                break;
+                let Some(origin) = error.origin.as_ref() else {
+                    return Err(native_watch_batch_error(error.source));
+                };
+                let Some(prefix_len) = submitted_len
+                    .checked_sub(error.remaining.len())
+                    .and_then(|count| count.checked_sub(1))
+                else {
+                    return Err(native_watch_contract_error(
+                        "notify returned an impossible remaining-operation count",
+                        &error,
+                    ));
+                };
+                let Some(origin_index) = cursor.checked_add(prefix_len) else {
+                    return Err(native_watch_contract_error(
+                        "notify returned an overflowing operation prefix",
+                        &error,
+                    ));
+                };
+                let Some(change) = changes.get(origin_index) else {
+                    return Err(native_watch_contract_error(
+                        "notify returned an origin outside the submitted operation suffix",
+                        &error,
+                    ));
+                };
+                let Some(remaining_start) = origin_index.checked_add(1) else {
+                    return Err(native_watch_contract_error(
+                        "notify returned an overflowing operation origin",
+                        &error,
+                    ));
+                };
+                let Some(expected_remaining_len) = end.checked_sub(remaining_start) else {
+                    return Err(native_watch_contract_error(
+                        "notify returned an origin after the submitted operation suffix",
+                        &error,
+                    ));
+                };
+                let suffix_matches = error.remaining.len() == expected_remaining_len
+                    && error
+                        .remaining
+                        .iter()
+                        .zip(&changes[remaining_start..end])
+                        .all(|(operation, planned)| planned.matches_path_op(operation));
+                if !change.matches_path_op(origin) || !suffix_matches {
+                    return Err(native_watch_contract_error(
+                        "notify returned an origin or remaining suffix inconsistent with the watch plan",
+                        &error,
+                    ));
+                }
+
+                for applied in &changes[cursor..origin_index] {
+                    applied.apply_to(&mut registered);
+                }
+
+                let tolerated = match change {
+                    WatchChange::Remove(_) => {
+                        matches!(&error.source.kind, notify::ErrorKind::WatchNotFound)
+                    }
+                    WatchChange::Add(_, _) => expected_missing_watch(&error.source),
+                };
+                if !tolerated {
+                    return Err(native_watch_error(
+                        change.action(),
+                        change.path(),
+                        error.source,
+                    ));
+                }
+
+                match change {
+                    WatchChange::Remove(path) => {
+                        registered.remove(path);
+                    }
+                    WatchChange::Add(path, _) => {
+                        registered.remove(path);
+                    }
+                }
+                tolerated_error = Some(format!(
+                    "{} {} failed with {:?} (paths: {:?})",
+                    change.action(),
+                    change.path().display(),
+                    error.source.kind,
+                    error.source.paths
+                ));
+                cursor = remaining_start;
             }
         }
     }
 
-    if primary_error.is_none() {
-        for (path, identity) in &add {
-            match paths.add(path, RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    registered.insert(path.clone(), identity.clone());
-                }
-                Err(error) if expected_watch_race(&error) => {}
-                Err(error) => {
-                    primary_error = Some(native_watch_error("watch", path, error));
-                    break;
-                }
-            }
-        }
+    if let Some(tolerated_error) = tolerated_error
+        && !registered.is_empty()
+    {
+        reassert_registered_watch(watcher, &registered, &tolerated_error)?;
     }
+    Ok(registered)
+}
 
-    let commit_error = paths.commit().err();
-    match (primary_error, commit_error) {
-        (None, None) => Ok(registered),
-        (Some(primary), None) => Err(primary),
-        (None, Some(commit)) => Err(native_watch_batch_commit_error(commit)),
-        (Some(primary), Some(commit)) => Err(Error::Invalid(format!(
-            "{primary}; additionally {}",
-            native_watch_batch_commit_message(&commit)
-        ))),
+fn expected_missing_watch(error: &notify::Error) -> bool {
+    match &error.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(io_error) => matches!(
+            io_error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+        _ => false,
     }
+}
+
+fn reassert_registered_watch(
+    watcher: &mut RecommendedWatcher,
+    registered: &BTreeMap<PathBuf, DirectoryIdentity>,
+    tolerated_error: &str,
+) -> Result<(), Error> {
+    let candidate = registered.iter().find_map(|(path, expected)| {
+        (directory_identity(path).as_ref() == Some(expected)).then_some(path)
+    });
+    let Some(path) = candidate else {
+        return Err(Error::Invalid(format!(
+            "cannot reassert preview watch after {tolerated_error}: no registered directory still matches its authorized identity"
+        )));
+    };
+    watcher
+        .watch(path, RecursiveMode::NonRecursive)
+        .map_err(|error| {
+            Error::Invalid(format!(
+                "failed to reassert preview watch {} after {tolerated_error}: {error}",
+                path.display()
+            ))
+        })
+}
+
+fn native_watch_batch_error(error: notify::Error) -> Error {
+    Error::Invalid(format!(
+        "failed to apply preview input watch batch: {:?} (paths: {:?})",
+        error.kind, error.paths
+    ))
+}
+
+fn native_watch_contract_error(message: &str, error: &notify::UpdatePathsError) -> Error {
+    Error::Invalid(format!("{message}: {error:?}"))
 }
 
 fn expected_watch_race(error: &notify::Error) -> bool {
@@ -2398,17 +2570,6 @@ fn native_watch_error(action: &str, path: &Path, error: notify::Error) -> Error 
         error.kind,
         error.paths
     ))
-}
-
-fn native_watch_batch_commit_error(error: notify::Error) -> Error {
-    Error::Invalid(native_watch_batch_commit_message(&error))
-}
-
-fn native_watch_batch_commit_message(error: &notify::Error) -> String {
-    format!(
-        "failed to commit preview input watch batch: {:?} (paths: {:?})",
-        error.kind, error.paths
-    )
 }
 
 fn hint_is_relevant(paths: &[PathBuf], graph: &InputGraph) -> bool {
@@ -2499,6 +2660,8 @@ mod tests {
     use std::fs;
     use std::net::{IpAddr, SocketAddr};
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
     fn test_policy(
@@ -2927,6 +3090,136 @@ mod tests {
             recovered.observation.nodes[&path_c].content_sha256,
             Some(sha2::Sha256::digest(b"# Current recovery input\n").into())
         );
+    }
+
+    fn assert_real_file_event(
+        receiver: &mpsc::Receiver<notify::Result<notify::Event>>,
+        file: &Path,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let event = receiver
+                .recv_timeout(remaining)
+                .expect("actual watcher reports the new child file");
+            let event = event.expect("actual watcher event is valid");
+            if event.paths.iter().any(|path| path == file) {
+                return;
+            }
+        }
+    }
+
+    fn assert_actual_watch_set(
+        watcher: &notify::RecommendedWatcher,
+        retained: &Path,
+        retired: Option<&Path>,
+    ) {
+        let paths = watcher
+            .watched_paths()
+            .expect("actual watcher reports its watched paths");
+        assert!(paths.iter().any(|path| {
+            path.path == retained && path.recursive_mode == notify::RecursiveMode::NonRecursive
+        }));
+        if let Some(retired) = retired {
+            assert!(!paths.iter().any(|path| path.path == retired));
+        }
+    }
+
+    #[test]
+    fn stale_native_removal_consumes_its_origin_before_a_real_add() {
+        let temp = TempDir::new().expect("watch transition fixture");
+        let directory_a = temp.path().join("a");
+        let directory_b = temp.path().join("b");
+        fs::create_dir_all(&directory_a).expect("create A");
+        fs::create_dir_all(&directory_b).expect("create B");
+        let identity_a = super::directory_identity(&directory_a).expect("identity for A");
+        let identity_b = super::directory_identity(&directory_b).expect("identity for B");
+        let prior = BTreeMap::from([(identity_a.canonical.clone(), identity_a.clone())]);
+        let next = BTreeMap::from([(identity_b.canonical.clone(), identity_b.clone())]);
+        let changes = super::planned_watch_changes(&next, &prior);
+        assert_eq!(
+            changes,
+            vec![
+                super::WatchChange::Remove(identity_a.canonical.clone()),
+                super::WatchChange::Add(identity_b.canonical.clone(), identity_b.clone()),
+            ]
+        );
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let mut watcher = notify::RecommendedWatcher::new(
+            move |event| {
+                let _ = event_tx.send(event);
+            },
+            notify::Config::default(),
+        )
+        .expect("create actual RecommendedWatcher");
+        watcher
+            .watch(&identity_a.canonical, notify::RecursiveMode::NonRecursive)
+            .expect("watch actual A");
+        watcher
+            .unwatch(&identity_a.canonical)
+            .expect("remove A from actual native watcher while logical map stays stale");
+        assert!(
+            !watcher
+                .watched_paths()
+                .expect("actual watcher reports its watched paths")
+                .iter()
+                .any(|path| path.path == identity_a.canonical)
+        );
+
+        let registered = super::apply_watch_plan(&mut watcher, &changes, &prior)
+            .expect("continue after stale A");
+        assert!(!registered.contains_key(&identity_a.canonical));
+        assert_eq!(registered.get(&identity_b.canonical), Some(&identity_b));
+        assert_actual_watch_set(&watcher, &identity_b.canonical, Some(&identity_a.canonical));
+
+        let observed = identity_b.canonical.join("new-child.txt");
+        fs::write(&observed, b"actual watcher event").expect("write under retained B");
+        assert_real_file_event(&event_rx, &observed);
+    }
+
+    #[test]
+    fn missing_planned_add_consumes_its_origin_before_the_next_real_add() {
+        let temp = TempDir::new().expect("watch transition fixture");
+        let directory_a = temp.path().join("a");
+        let directory_b = temp.path().join("b");
+        fs::create_dir_all(&directory_a).expect("create A");
+        fs::create_dir_all(&directory_b).expect("create B");
+        let identity_a = super::directory_identity(&directory_a).expect("identity for A");
+        let identity_b = super::directory_identity(&directory_b).expect("identity for B");
+        let prior = BTreeMap::new();
+        let next = BTreeMap::from([
+            (identity_a.canonical.clone(), identity_a.clone()),
+            (identity_b.canonical.clone(), identity_b.clone()),
+        ]);
+        let changes = super::planned_watch_changes(&next, &prior);
+        assert_eq!(
+            changes,
+            vec![
+                super::WatchChange::Add(identity_a.canonical.clone(), identity_a.clone()),
+                super::WatchChange::Add(identity_b.canonical.clone(), identity_b.clone()),
+            ]
+        );
+
+        let (event_tx, event_rx) = mpsc::channel();
+        let mut watcher = notify::RecommendedWatcher::new(
+            move |event| {
+                let _ = event_tx.send(event);
+            },
+            notify::Config::default(),
+        )
+        .expect("create actual RecommendedWatcher");
+        fs::remove_dir_all(&identity_a.canonical).expect("remove planned A before applying");
+
+        let registered = super::apply_watch_plan(&mut watcher, &changes, &prior)
+            .expect("skip missing A and apply B");
+        assert!(!registered.contains_key(&identity_a.canonical));
+        assert_eq!(registered.get(&identity_b.canonical), Some(&identity_b));
+        assert_actual_watch_set(&watcher, &identity_b.canonical, Some(&identity_a.canonical));
+
+        let observed = identity_b.canonical.join("new-child.txt");
+        fs::write(&observed, b"actual watcher event").expect("write under retained B");
+        assert_real_file_event(&event_rx, &observed);
     }
 
     #[test]

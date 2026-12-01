@@ -2,6 +2,8 @@
 
 ## Unreleased — next candidate (not in registry 0.1.0-rc1)
 
+- Upgrade the live-preview watcher to notify 9.0.0 to avoid its previous macOS FSEvents shutdown purge and improve stream stop behavior while retaining the native backend.
+
 ### Added
 
 - Default Cargo builds use pinned Cobalt and Pagefind Rust libraries, so complete site builds do not require separately installed executables.
