@@ -81,6 +81,15 @@ pub enum Error {
         /// Contextual engine or runtime failure.
         message: String,
     },
+    /// A named member of a composed showcase failed to build.
+    #[error("showcase site {site:?} failed to build: {source}")]
+    ShowcaseBuild {
+        /// Logical site identifier from the showcase manifest.
+        site: String,
+        /// Underlying member build failure.
+        #[source]
+        source: Box<Error>,
+    },
     /// The preview failed and also encountered an error while releasing its owned resources.
     #[error("{primary}; preview cleanup also failed: {cleanup}")]
     PreviewCleanup {

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Config, validate_base_path};
 use crate::input::ProtectedInputPolicy;
-use crate::{BuildOptions, Error, GenerationOptions};
+use crate::{BuildOptions, Error, GenerationOptions, ShowcaseBuildOptions};
 
 const STATE: &str = ".akibiyori-preview-state";
 const OWNER: &str = "owner.json";
@@ -28,10 +28,19 @@ static UNIQUE: AtomicU64 = AtomicU64::new(0);
 #[serde(deny_unknown_fields)]
 struct OwnerRecord {
     version: u32,
-    canonical_config: PathBuf,
-    lexical_input_root: PathBuf,
-    canonical_input_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canonical_config: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lexical_input_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canonical_input_root: Option<PathBuf>,
     base_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    showcase_manifest: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    showcase_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -65,14 +74,35 @@ pub(crate) struct GenerationDirectory {
 
 impl OutputSession {
     pub(crate) fn open(
-        build: &BuildOptions,
+        build: Option<&BuildOptions>,
+        showcase: Option<&ShowcaseBuildOptions>,
         assets: Option<&Path>,
         generation: &GenerationOptions,
         protected_inputs: &ProtectedInputPolicy,
     ) -> Result<Self, Error> {
-        validate_base_path(&build.base_path)?;
+        match (build, showcase) {
+            (Some(build), None) => validate_base_path(&build.base_path)?,
+            (None, Some(showcase)) => validate_base_path(showcase.base_path())?,
+            _ => {
+                return Err(Error::Invalid(
+                    "preview must have exactly one project or showcase target".into(),
+                ));
+            }
+        }
         let root = protected_inputs.output_root().to_path_buf();
-        validate_boundaries(build, &root, assets, generation, protected_inputs)?;
+        match (build, showcase) {
+            (Some(build), None) => {
+                validate_boundaries(build, &root, assets, generation, protected_inputs)?
+            }
+            (None, Some(showcase)) => {
+                validate_showcase_boundaries(showcase, &root, generation, protected_inputs)?
+            }
+            _ => {
+                return Err(Error::Invalid(
+                    "preview must have exactly one project or showcase target".into(),
+                ));
+            }
+        }
 
         let root_existed = preflight_root(&root)?;
         if !root_existed {
@@ -92,7 +122,7 @@ impl OutputSession {
         if !state_existed {
             fs::create_dir(&state).map_err(|e| Error::write(&state, e))?;
         }
-        let owner = owner_record(build)?;
+        let owner = owner_record(build, showcase)?;
         let owner_id = owner_id(&owner)?;
         let owner_path = state.join(OWNER);
         let lock_path = state.join(LOCK);
@@ -476,23 +506,59 @@ fn validate_real_directory(path: &Path, label: &str) -> Result<(), Error> {
     }
 }
 
-fn owner_record(build: &BuildOptions) -> Result<OwnerRecord, Error> {
-    let config = absolute(&build.config)?;
-    let canonical_config = config.canonicalize().map_err(|e| Error::read(&config, e))?;
-    let lexical_input_root = config
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let canonical_input_root = lexical_input_root
-        .canonicalize()
-        .map_err(|e| Error::read(&lexical_input_root, e))?;
-    Ok(OwnerRecord {
-        version: OWNER_VERSION,
-        canonical_config,
-        lexical_input_root,
-        canonical_input_root,
-        base_path: build.base_path.clone(),
-    })
+fn owner_record(
+    build: Option<&BuildOptions>,
+    showcase: Option<&ShowcaseBuildOptions>,
+) -> Result<OwnerRecord, Error> {
+    match (build, showcase) {
+        (Some(build), None) => {
+            let config = absolute(&build.config)?;
+            let canonical_config = config.canonicalize().map_err(|e| Error::read(&config, e))?;
+            let lexical_input_root = config
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let canonical_input_root = lexical_input_root
+                .canonicalize()
+                .map_err(|e| Error::read(&lexical_input_root, e))?;
+            Ok(OwnerRecord {
+                version: OWNER_VERSION,
+                canonical_config: Some(canonical_config),
+                lexical_input_root: Some(lexical_input_root),
+                canonical_input_root: Some(canonical_input_root),
+                base_path: build.base_path.clone(),
+                owner_kind: None,
+                showcase_manifest: None,
+                showcase_root: None,
+            })
+        }
+        (None, Some(showcase)) => {
+            let manifest = absolute(showcase.manifest())?;
+            let canonical_manifest = manifest
+                .canonicalize()
+                .map_err(|error| Error::read(&manifest, error))?;
+            let lexical_root = manifest
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let canonical_root = lexical_root
+                .canonicalize()
+                .map_err(|error| Error::read(&lexical_root, error))?;
+            Ok(OwnerRecord {
+                version: OWNER_VERSION,
+                canonical_config: None,
+                lexical_input_root: None,
+                canonical_input_root: None,
+                base_path: showcase.base_path().to_owned(),
+                owner_kind: Some("showcase".to_owned()),
+                showcase_manifest: Some(canonical_manifest),
+                showcase_root: Some(canonical_root),
+            })
+        }
+        _ => Err(Error::Invalid(
+            "preview must have exactly one project or showcase owner".into(),
+        )),
+    }
 }
 
 fn owner_id(owner: &OwnerRecord) -> Result<String, Error> {
@@ -649,6 +715,46 @@ fn validate_boundaries(
                 "preview assets cannot contain the config tree".into(),
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_showcase_boundaries(
+    showcase: &ShowcaseBuildOptions,
+    output: &Path,
+    generation: &GenerationOptions,
+    protected_inputs: &ProtectedInputPolicy,
+) -> Result<(), Error> {
+    let manifest = showcase.manifest();
+    let plan = crate::showcase::ShowcasePlan::load(
+        manifest,
+        generation.expected_showcase_sites(),
+        Some(protected_inputs),
+    )?;
+    for member in plan.members() {
+        let mut build = BuildOptions::new(&member.config_path, output);
+        build.base_path = format!("{}{}", showcase.base_path(), member.mount);
+        validate_boundaries(
+            &build,
+            output,
+            None,
+            &GenerationOptions::default(),
+            protected_inputs,
+        )?;
+    }
+    reject_allowed_input(output, manifest, "showcase manifest")?;
+    let declared =
+        crate::showcase::preview_manifest_inputs_with_policy(manifest, Some(protected_inputs))?;
+    for input in declared.allowed {
+        reject_allowed_input(output, &input, "showcase input")?;
+    }
+    for input in declared.confined {
+        protected_inputs.check_confined(&input.root, &input.relative, "showcase theme input")?;
+        reject_containment(
+            output,
+            &absolute(&input.root.join(input.relative))?,
+            "preview output cannot contain a showcase input",
+        )?;
     }
     Ok(())
 }

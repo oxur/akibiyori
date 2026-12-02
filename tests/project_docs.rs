@@ -2596,15 +2596,20 @@ fn demo_site_refuses_unowned_symlink_extra_marker_and_source_outputs() {
 }
 
 #[test]
-fn failed_native_build_leaves_partial_output_without_success_marker() {
+fn failed_managed_build_discards_candidate_without_success_marker() {
     let temp = TempDir::new().expect("temporary failed output");
     let output = temp.path().join("failed");
     let missing_pagefind = temp.path().join("pagefind-does-not-exist");
     let result = run_script("root", &output, missing_pagefind.to_str().unwrap());
     assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr).to_lowercase();
     assert!(
-        output.is_dir(),
-        "script partial output remains available for inspection"
+        stderr.contains("pagefind") && stderr.contains("version"),
+        "{stderr}"
+    );
+    assert!(
+        !output.exists(),
+        "failed managed candidate is not published"
     );
     assert!(!temp.path().join("failed.owned").exists());
 }

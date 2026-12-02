@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use akibiyori::{BuildOptions, PreviewControl, PreviewEvent, ServeOptions, serve};
+use akibiyori::{
+    BuildOptions, PreviewControl, PreviewEvent, ServeOptions, ShowcaseBuildOptions, serve,
+};
 use notify::Watcher;
 use tempfile::TempDir;
 
@@ -196,7 +198,15 @@ fn open_stalled_response(address: SocketAddr, path: &str) -> TcpStream {
 }
 
 fn wait_event(receiver: &PreviewEvents, predicate: impl Fn(&PreviewEvent) -> bool) -> PreviewEvent {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    wait_event_with_timeout(receiver, Duration::from_secs(60), predicate)
+}
+
+fn wait_event_with_timeout(
+    receiver: &PreviewEvents,
+    timeout: Duration,
+    predicate: impl Fn(&PreviewEvent) -> bool,
+) -> PreviewEvent {
+    let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let event = receiver.recv_timeout(remaining).unwrap_or_else(|error| {
@@ -723,6 +733,201 @@ fn real_server_serves_prefixed_site_and_recovers_after_invalid_edit() {
     );
 
     service.stop().expect("service stopped cleanly");
+}
+
+#[test]
+fn real_showcase_preview_serves_nonfirst_docs_owner_under_global_prefix() {
+    let temp = TempDir::new().expect("showcase preview fixture root");
+    let demo_root = temp.path().join("demo");
+    let docs_root = temp.path().join("docs");
+    fs::create_dir_all(&demo_root).expect("create demo owner");
+    fs::create_dir_all(&docs_root).expect("create Docs owner");
+    fs::write(
+        demo_root.join("index.md"),
+        "# Demo API\n\nThe first owner.\n",
+    )
+    .expect("write demo home");
+    fs::write(
+        demo_root.join("reference.md"),
+        "# Demo Reference\n\nThe API reference.\n",
+    )
+    .expect("write demo reference");
+    fs::write(
+        docs_root.join("manual.md"),
+        "# Documentation Manual\n\nOriginal manual.\n",
+    )
+    .expect("write Docs page");
+    fs::write(
+        docs_root.join("reference.md"),
+        "# Manual API Reference\n\nThe Docs owner reference.\n",
+    )
+    .expect("write Docs API reference");
+    let contract = r#"{"openapi":"3.0.3","info":{"title":"Preview fixture API","version":"1.0.0"},"paths":{},"components":{"schemas":{}}}"#;
+    fs::write(demo_root.join("contract.json"), contract).expect("write demo contract");
+    fs::write(docs_root.join("contract.json"), contract).expect("write Docs contract");
+    let demo_config = demo_root.join("config.json");
+    let docs_config = docs_root.join("config.json");
+    let demo_config_value = serde_json::json!({
+        "version": 1,
+        "title": "Demo API",
+        "contracts": [
+            {"id": "preview", "label": "Preview API", "path": "contract.json"}
+        ],
+        "pages": [
+            {"source": "index.md", "title": "Demo API", "route": "/"},
+            {"source": "reference.md", "title": "Demo Reference", "route": "/reference/"}
+        ]
+    });
+    let docs_config_value = serde_json::json!({
+        "version": 1,
+        "title": "Documentation",
+        "contracts": [
+            {"id": "manual", "label": "Manual API", "path": "contract.json"}
+        ],
+        "pages": [
+            {"source": "manual.md", "title": "Documentation Manual", "route": "/docs/"},
+            {"source": "reference.md", "title": "Manual API Reference", "route": "/reference/"}
+        ]
+    });
+    let write_demo_config = || {
+        fs::write(
+            &demo_config,
+            serde_json::to_vec_pretty(&demo_config_value).expect("serialize demo config"),
+        )
+        .expect("write demo config");
+    };
+    write_demo_config();
+    fs::write(
+        &docs_config,
+        serde_json::to_vec_pretty(&docs_config_value).expect("serialize Docs config"),
+    )
+    .expect("write Docs config");
+    let manifest = temp.path().join("showcase.json");
+    let manifest_value = serde_json::json!({
+        "version": 1,
+        "docs": {"site": "docs", "route": "/docs/", "label": "Manual"},
+        "categories": [
+            {"id": "demos", "label": "Demonstrations", "site": "demo", "route": "/"}
+        ],
+        "sites": [
+            {
+                "id": "demo",
+                "label": "Demo API",
+                "config": demo_config,
+                "mount": "/api",
+                "entry_route": "/reference/",
+                "category": "demos"
+            },
+            {
+                "id": "docs",
+                "label": "Documentation",
+                "config": docs_config,
+                "mount": "/manual",
+                "entry_route": "/docs/"
+            }
+        ]
+    });
+    fs::write(
+        &manifest,
+        serde_json::to_vec_pretty(&manifest_value).expect("serialize generic manifest"),
+    )
+    .expect("write generic manifest");
+    let showcase = ShowcaseBuildOptions::new(&manifest, temp.path().join("preview"))
+        .with_base_path("/preview");
+    let options = ServeOptions::for_showcase(showcase)
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (service, events) = RunningPreview::start(options);
+    let ready = match events.recv_timeout(Duration::from_secs(90)) {
+        Ok(event) => event,
+        Err(error) => panic!(
+            "composed preview did not reach Ready ({error}); service result: {:?}",
+            service.stop()
+        ),
+    };
+    let (address, url) = match ready {
+        PreviewEvent::Ready { address, url, .. } => (address, url),
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(url.ends_with("/preview/manual/docs/"), "{url}");
+    let (manual_headers, manual_body) = request(address, "/preview/manual/docs/", "GET");
+    assert!(
+        manual_headers.starts_with("HTTP/1.1 200"),
+        "{manual_headers}"
+    );
+    assert!(String::from_utf8_lossy(&manual_body).contains("Documentation Manual"));
+    let (demo_headers, _) = request(address, "/preview/api/reference/", "GET");
+    assert!(demo_headers.starts_with("HTTP/1.1 200"), "{demo_headers}");
+
+    fs::write(
+        demo_root.join("reference.md"),
+        "# Demo Reference\n\nUpdated through the demo owner.\n",
+    )
+    .expect("edit non-Docs owner page");
+    let updated = wait_event_with_timeout(&events, Duration::from_secs(30), |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    assert!(matches!(updated, PreviewEvent::Rebuilt { .. }));
+    let (_, updated_body) = request(address, "/preview/api/reference/", "GET");
+    assert!(String::from_utf8_lossy(&updated_body).contains("Updated through the demo owner"));
+
+    let mut forbidden_manifest = manifest_value.clone();
+    forbidden_manifest["sites"][0]["config"] =
+        serde_json::json!(temp.path().join("preview/forbidden.json"));
+    fs::write(
+        &manifest,
+        serde_json::to_vec_pretty(&forbidden_manifest).expect("serialize forbidden manifest"),
+    )
+    .expect("select a config under the managed preview output");
+    wait_event_with_timeout(&events, Duration::from_secs(30), |event| {
+        matches!(event, PreviewEvent::BuildFailed { .. })
+    });
+    let (last_good_headers, last_good_body) = request(address, "/preview/api/reference/", "GET");
+    assert!(
+        last_good_headers.starts_with("HTTP/1.1 200"),
+        "{last_good_headers}"
+    );
+    assert!(String::from_utf8_lossy(&last_good_body).contains("Updated through the demo owner"));
+    fs::write(
+        &manifest,
+        serde_json::to_vec_pretty(&manifest_value).expect("serialize restored manifest"),
+    )
+    .expect("restore valid showcase manifest");
+    wait_event_with_timeout(&events, Duration::from_secs(30), |event| {
+        matches!(event, PreviewEvent::Rebuilt { .. })
+    });
+    service.stop().expect("stop composed live preview");
+
+    let mut docs_owned_by_demo = manifest_value;
+    docs_owned_by_demo["docs"]["site"] = serde_json::json!("demo");
+    docs_owned_by_demo["docs"]["route"] = serde_json::json!("/");
+    docs_owned_by_demo["docs"]["label"] = serde_json::json!("Demo documentation");
+    fs::write(
+        &manifest,
+        serde_json::to_vec_pretty(&docs_owned_by_demo).expect("serialize changed Docs ownership"),
+    )
+    .expect("change the Docs owner in the same manifest");
+    let showcase = ShowcaseBuildOptions::new(&manifest, temp.path().join("preview"))
+        .with_base_path("/preview");
+    let options = ServeOptions::for_showcase(showcase)
+        .without_watch()
+        .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let (reopened_service, reopened_events) = RunningPreview::start(options);
+    let reopened = reopened_events
+        .recv_timeout(Duration::from_secs(30))
+        .expect("same manifest owner should reopen after Docs ownership changes");
+    let (reopened_address, reopened_url) = match reopened {
+        PreviewEvent::Ready { address, url, .. } => (address, url),
+        other => panic!("expected Ready after Docs ownership change, got {other:?}"),
+    };
+    assert!(reopened_url.ends_with("/preview/api/"), "{reopened_url}");
+    let (reopened_headers, _) = request(reopened_address, "/preview/api/", "GET");
+    assert!(
+        reopened_headers.starts_with("HTTP/1.1 200"),
+        "{reopened_headers}"
+    );
+    reopened_service
+        .stop()
+        .expect("stop reopened composed live preview");
 }
 
 #[test]

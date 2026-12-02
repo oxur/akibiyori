@@ -86,8 +86,11 @@ PREVIEW_HOST ?= 127.0.0.1
 PREVIEW_PORT ?= 8000
 PREVIEW_DOCS_OUTPUT := target/preview/docs
 PREVIEW_DOCS_PREFIX_OUTPUT := target/preview/docs-prefix
+PREVIEW_SHOWCASE_OUTPUT := target/preview/showcase
+PREVIEW_SHOWCASE_PREFIX_OUTPUT := target/preview/showcase-prefix
+SHOWCASE_MANIFEST ?= akibiyori-showcase.json
 
-.PHONY: icons compile fmt check test docs docs-prefix serve-docs serve-docs-prefix demo-site demo-site-prefix example example-prefix package-check reference-example reference-example-prefix planets-example planets-example-prefix kubernetes-example kubernetes-example-prefix petstore-example petstore-example-prefix clean-example theme-example theme-example-prefix clean-theme-example theme-builtin-example theme-builtin-example-prefix clean-theme-builtin-example theme-pair-example theme-pair-example-prefix clean-theme-pair-example theme-demo-example theme-demo-example-prefix clean-theme-demo-example planets-light-example planets-light-example-prefix clean-planets-light-example planets-system-example planets-system-example-prefix clean-planets-system-example house-example house-example-prefix forest-example forest-example-prefix botanist-example botanist-example-prefix clean-botanist-example pacific-example pacific-example-prefix clean-pacific-example
+.PHONY: icons compile fmt check test docs docs-prefix serve-docs serve-docs-prefix serve-demo-site serve-demo-site-prefix demo-site demo-site-prefix example example-prefix package-check reference-example reference-example-prefix planets-example planets-example-prefix kubernetes-example kubernetes-example-prefix petstore-example petstore-example-prefix clean-example theme-example theme-example-prefix clean-theme-example theme-builtin-example theme-builtin-example-prefix clean-theme-builtin-example theme-pair-example theme-pair-example-prefix clean-theme-pair-example theme-demo-example theme-demo-example-prefix clean-theme-demo-example planets-light-example planets-light-example-prefix clean-planets-light-example planets-system-example planets-system-example-prefix clean-planets-system-example house-example house-example-prefix forest-example forest-example-prefix botanist-example botanist-example-prefix clean-botanist-example pacific-example pacific-example-prefix clean-pacific-example
 
 compile:
 	$(CARGO) check
@@ -591,6 +594,14 @@ serve-docs:
 
 serve-docs-prefix:
 	$(CARGO) run --locked -- serve --config akibiyori-docs.json --output "$(PREVIEW_DOCS_PREFIX_OUTPUT)" --base-path /akibiyori-docs --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)"
+
+# Build and serve the complete five-owner showcase at the domain root or below
+# one shared prefix.
+serve-demo-site:
+	$(CARGO) run --locked -- serve-showcase --manifest "$(SHOWCASE_MANIFEST)" --output "$(PREVIEW_SHOWCASE_OUTPUT)" --showcase-expected-sites docs,observatory,planets,kubernetes,petstore --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)"
+
+serve-demo-site-prefix:
+	$(CARGO) run --locked -- serve-showcase --manifest "$(SHOWCASE_MANIFEST)" --output "$(PREVIEW_SHOWCASE_PREFIX_OUTPUT)" --base-path /akibiyori-docs --showcase-expected-sites docs,observatory,planets,kubernetes,petstore --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)"
 
 DEMO_SITE_ROOT := target/demo-site/root
 DEMO_SITE_PREFIX := target/demo-site/prefix

@@ -2,7 +2,9 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
-use akibiyori::{BuildOptions, GenerationOptions, ShowcaseOptions, ThemePresentation};
+use akibiyori::{
+    BuildOptions, GenerationOptions, ShowcaseBuildOptions, ShowcaseOptions, ThemePresentation,
+};
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 
@@ -73,6 +75,30 @@ enum Command {
         #[arg(long)]
         showcase_expected_sites: Option<String>,
     },
+    /// Build every owner in a showcase manifest and merge the static site.
+    BuildShowcase {
+        /// Whole-showcase manifest JSON path.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Fresh or empty build-root directory.
+        #[arg(long)]
+        output: PathBuf,
+        /// Normalized path prefix shared by every showcase site.
+        #[arg(long, default_value = "")]
+        base_path: String,
+        /// Theme profile presentation (deploy or demo).
+        #[arg(long, value_enum)]
+        theme_mode: Option<ThemePresentation>,
+        /// Explicit Cobalt executable or PATH-resolved command name.
+        #[arg(long, value_parser = OsStringValueParser::new().map(PathBuf::from))]
+        cobalt: Option<PathBuf>,
+        /// Explicit Pagefind executable or PATH-resolved command name.
+        #[arg(long, value_parser = OsStringValueParser::new().map(PathBuf::from))]
+        pagefind: Option<PathBuf>,
+        /// Require the manifest to contain exactly these comma-separated site IDs.
+        #[arg(long)]
+        showcase_expected_sites: Option<String>,
+    },
     /// Build and serve a local preview, watching authored inputs for changes.
     #[cfg(feature = "live-preview")]
     Serve {
@@ -103,6 +129,30 @@ enum Command {
             help = "Merge a dedicated asset directory into the served assets tree"
         )]
         assets: Option<PathBuf>,
+        #[arg(long, help = "Build and serve once without watching input changes")]
+        no_watch: bool,
+    },
+    /// Build and serve every owner in a showcase manifest, watching typed authored inputs.
+    #[cfg(feature = "live-preview")]
+    ServeShowcase {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, default_value = "target/akibiyori-showcase-preview")]
+        output: PathBuf,
+        #[arg(long, default_value = "")]
+        base_path: String,
+        #[arg(long, value_enum)]
+        theme_mode: Option<ThemePresentation>,
+        #[arg(long, value_parser = OsStringValueParser::new().map(PathBuf::from))]
+        cobalt: Option<PathBuf>,
+        #[arg(long, value_parser = OsStringValueParser::new().map(PathBuf::from))]
+        pagefind: Option<PathBuf>,
+        #[arg(long)]
+        showcase_expected_sites: Option<String>,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
         #[arg(long, help = "Build and serve once without watching input changes")]
         no_watch: bool,
     },
@@ -191,6 +241,56 @@ fn main() -> std::process::ExitCode {
                 }
             }
         }
+        Command::BuildShowcase {
+            manifest,
+            output,
+            base_path,
+            theme_mode,
+            cobalt,
+            pagefind,
+            showcase_expected_sites,
+        } => {
+            let mut options = ShowcaseBuildOptions::new(manifest, output)
+                .with_base_path(base_path)
+                .with_cobalt(cobalt.unwrap_or_default())
+                .with_pagefind(pagefind.unwrap_or_default());
+            let mut generation = GenerationOptions::default();
+            if let Some(mode) = theme_mode {
+                generation = generation.with_theme_mode(mode);
+            }
+            if let Some(sites) = showcase_expected_sites {
+                generation = generation
+                    .with_showcase_expected_sites(sites.split(',').map(str::to_owned).collect());
+            }
+            options = options.with_generation_options(generation);
+            match akibiyori::build_showcase(&options) {
+                Ok(report) => {
+                    for site in &report.sites {
+                        println!(
+                            "built {:?}: {} authored pages, {} operation pages, {} model pages",
+                            site.id,
+                            site.build.generation.authored_pages,
+                            site.build.generation.operation_pages,
+                            site.build.generation.model_pages
+                        );
+                        for diagnostic in &site.build.generation.diagnostics {
+                            eprintln!(
+                                "warning: {} at {}: {}",
+                                diagnostic.contract, diagnostic.pointer, diagnostic.message
+                            );
+                        }
+                    }
+                    println!("Site root: {}", report.site_root.display());
+                    println!("Served directory: {}", report.served_dir.display());
+                    println!("Entry route: {}", report.entry_route);
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
         #[cfg(feature = "live-preview")]
         Command::Serve {
             config,
@@ -225,6 +325,61 @@ fn main() -> std::process::ExitCode {
             if let Some(assets) = assets {
                 options = options.with_assets(assets);
             }
+            if no_watch {
+                options = options.without_watch();
+            }
+            let control = akibiyori::PreviewControl::default();
+            let signal_control = control.clone();
+            if let Err(error) = ctrlc::set_handler(move || signal_control.cancel()) {
+                eprintln!("error: failed to install Ctrl-C handler: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+            match akibiyori::serve(&options, &control, |event| match event {
+                akibiyori::PreviewEvent::Ready { url, .. } => println!("preview ready: {url}"),
+                akibiyori::PreviewEvent::Rebuilt { site_root } => {
+                    println!("preview rebuilt: {}", site_root.display())
+                }
+                akibiyori::PreviewEvent::BuildFailed { message } => {
+                    eprintln!("preview build failed: {message}")
+                }
+                other => eprintln!("preview event: {other:?}"),
+            }) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            }
+        }
+        #[cfg(feature = "live-preview")]
+        Command::ServeShowcase {
+            manifest,
+            output,
+            base_path,
+            theme_mode,
+            cobalt,
+            pagefind,
+            showcase_expected_sites,
+            host,
+            port,
+            no_watch,
+        } => {
+            let mut generation = GenerationOptions::default();
+            if let Some(mode) = theme_mode {
+                generation = generation.with_theme_mode(mode);
+            }
+            if let Some(sites) = showcase_expected_sites {
+                generation = generation
+                    .with_showcase_expected_sites(sites.split(',').map(str::to_owned).collect());
+            }
+            let showcase = ShowcaseBuildOptions::new(manifest, output)
+                .with_base_path(base_path)
+                .with_cobalt(cobalt.unwrap_or_default())
+                .with_pagefind(pagefind.unwrap_or_default())
+                .with_generation_options(generation.clone());
+            let mut options = akibiyori::ServeOptions::for_showcase(showcase)
+                .with_generation_options(generation)
+                .with_address(SocketAddr::new(host, port));
             if no_watch {
                 options = options.without_watch();
             }

@@ -16,6 +16,7 @@ mod schema_resources;
 #[cfg(feature = "live-preview")]
 mod serve;
 mod showcase;
+mod showcase_build;
 mod theme;
 
 pub use build::{BuildOptions, BuildReport, build, build_with_options, build_with_showcase};
@@ -23,6 +24,9 @@ pub use error::Error;
 #[cfg(feature = "live-preview")]
 pub use serve::{PreviewControl, PreviewEvent, ServeOptions, serve};
 pub use showcase::ShowcaseOptions;
+pub use showcase_build::{
+    ShowcaseBuildOptions, ShowcaseBuildReport, ShowcaseSiteBuildReport, build_showcase,
+};
 pub use theme::ThemePresentation;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,10 +54,10 @@ pub struct GenerationOptions {
     showcase: Option<ShowcaseOptions>,
     showcase_expected_sites: Option<Vec<String>>,
     protected_inputs: Option<input::ProtectedInputPolicy>,
+    showcase_plan: Option<std::sync::Arc<showcase::ShowcasePlan>>,
 }
 
 impl GenerationOptions {
-    #[cfg(feature = "live-preview")]
     pub(crate) fn with_protected_inputs(mut self, policy: input::ProtectedInputPolicy) -> Self {
         self.protected_inputs = Some(policy);
         self
@@ -62,6 +66,31 @@ impl GenerationOptions {
     #[cfg(feature = "live-preview")]
     pub(crate) fn preview_showcase(&self) -> Option<&ShowcaseOptions> {
         self.showcase.as_ref()
+    }
+
+    pub(crate) fn showcase_selection(&self) -> Option<&ShowcaseOptions> {
+        self.showcase.as_ref()
+    }
+
+    pub(crate) fn expected_showcase_sites(&self) -> Option<&[String]> {
+        self.showcase_expected_sites.as_deref()
+    }
+
+    pub(crate) fn with_showcase_plan(
+        mut self,
+        showcase: ShowcaseOptions,
+        plan: std::sync::Arc<showcase::ShowcasePlan>,
+    ) -> Self {
+        self.showcase = Some(showcase);
+        self.showcase_plan = Some(plan);
+        self
+    }
+
+    #[cfg(feature = "live-preview")]
+    pub(crate) fn without_showcase(mut self) -> Self {
+        self.showcase = None;
+        self.showcase_plan = None;
+        self
     }
 
     /// Override the presentation declared in the configuration.
@@ -90,6 +119,7 @@ impl GenerationOptions {
     /// ```
     pub fn with_showcase(mut self, showcase: ShowcaseOptions) -> Self {
         self.showcase = Some(showcase);
+        self.showcase_plan = None;
         self
     }
 
@@ -326,23 +356,23 @@ fn generate_internal(
         Some(policy) => Config::load_with_policy(config_path, Some(policy))?,
         None => Config::load(config_path)?,
     };
-    let showcase_context = options
-        .showcase
-        .as_ref()
-        .map(|showcase| {
-            showcase::load_and_project(
+    let showcase_context = match options.showcase.as_ref() {
+        Some(showcase) => Some(match &options.showcase_plan {
+            Some(plan) => plan.project(showcase, config_path, &config_root, base_path)?,
+            None => showcase::load_and_project(
                 showcase,
                 config_path,
                 &config_root,
                 base_path,
                 options.showcase_expected_sites.as_deref(),
                 options.protected_inputs.as_ref(),
-            )
-        })
-        .transpose()?;
+            )?,
+        }),
+        None => None,
+    };
     let central_theme = showcase_context
         .as_ref()
-        .and_then(|context| context.theme.as_ref());
+        .and_then(|context| context.theme.as_deref());
     let selected_theme = central_theme.unwrap_or(&config.theme);
     let theme_root = showcase_context
         .as_ref()

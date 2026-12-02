@@ -14,7 +14,7 @@ use sha2::Digest;
 
 use crate::config::Config;
 use crate::input::ProtectedInputPolicy;
-use crate::{BuildOptions, Error, GenerationOptions, build_with_options};
+use crate::{BuildOptions, Error, GenerationOptions, ShowcaseBuildOptions, build_with_options};
 
 mod output;
 
@@ -23,19 +23,36 @@ use output::{GenerationDirectory, OutputSession};
 /// Configuration for a blocking local preview service.
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
-    build: BuildOptions,
+    target: ServeTarget,
     generation: GenerationOptions,
     address: SocketAddr,
     assets: Option<PathBuf>,
     watch: bool,
 }
 
+#[derive(Debug, Clone)]
+enum ServeTarget {
+    Project(BuildOptions),
+    Showcase(ShowcaseBuildOptions),
+}
+
 impl ServeOptions {
     /// Create preview options from the same build inputs used by [`crate::build`].
     pub fn new(build: BuildOptions) -> Self {
         Self {
-            build,
+            target: ServeTarget::Project(build),
             generation: GenerationOptions::default(),
+            address: SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8000),
+            assets: None,
+            watch: true,
+        }
+    }
+
+    /// Create preview options that compose and serve every owner in a showcase manifest.
+    pub fn for_showcase(showcase: ShowcaseBuildOptions) -> Self {
+        Self {
+            target: ServeTarget::Showcase(showcase.clone()),
+            generation: showcase.generation_options().clone(),
             address: SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8000),
             assets: None,
             watch: true,
@@ -44,7 +61,10 @@ impl ServeOptions {
 
     /// Set generation options used for each build.
     pub fn with_generation_options(mut self, generation: GenerationOptions) -> Self {
-        self.generation = generation;
+        self.generation = generation.clone();
+        if let ServeTarget::Showcase(showcase) = &mut self.target {
+            *showcase = showcase.clone().with_generation_options(generation);
+        }
         self
     }
 
@@ -64,6 +84,20 @@ impl ServeOptions {
     pub fn without_watch(mut self) -> Self {
         self.watch = false;
         self
+    }
+
+    fn output_path(&self) -> &Path {
+        match &self.target {
+            ServeTarget::Project(build) => &build.output,
+            ServeTarget::Showcase(showcase) => showcase.output(),
+        }
+    }
+
+    fn base_path(&self) -> &str {
+        match &self.target {
+            ServeTarget::Project(build) => &build.base_path,
+            ServeTarget::Showcase(showcase) => showcase.base_path(),
+        }
     }
 }
 
@@ -122,15 +156,37 @@ where
     if control.is_cancelled() {
         return Ok(());
     }
-    let output_root = output::resolve_prospective(&options.build.output)?;
+    let output_root = output::resolve_prospective(options.output_path())?;
     let protected_inputs =
         ProtectedInputPolicy::from_output_root(output_root, options.assets.as_deref())?;
-    let mut output = OutputSession::open(
-        &options.build,
-        options.assets.as_deref(),
-        &options.generation,
-        &protected_inputs,
-    )?;
+    if matches!(&options.target, ServeTarget::Showcase(_)) {
+        if options.assets.is_some() {
+            return Err(Error::Invalid(
+                "external preview assets are not supported for composed showcases".into(),
+            ));
+        }
+        if options.generation.showcase_selection().is_some() {
+            return Err(Error::Invalid(
+                "composed showcase preview supplies member context internally".into(),
+            ));
+        }
+    }
+    let mut output = match &options.target {
+        ServeTarget::Project(build) => OutputSession::open(
+            Some(build),
+            None,
+            options.assets.as_deref(),
+            &options.generation,
+            &protected_inputs,
+        )?,
+        ServeTarget::Showcase(showcase) => OutputSession::open(
+            None,
+            Some(showcase),
+            options.assets.as_deref(),
+            &options.generation,
+            &protected_inputs,
+        )?,
+    };
     let (event_tx, event_rx) = mpsc::sync_channel(256);
     let dirty_overflow = Arc::new(AtomicBool::new(false));
     let watcher_error = Arc::new(Mutex::new(None::<Arc<notify::Error>>));
@@ -170,12 +226,7 @@ where
             notify::Config::default(),
         )
         .map_err(|e| Error::Invalid(format!("failed to create input watcher: {e}")))?;
-        let graph = register_inputs(
-            &options.build,
-            options.assets.as_deref(),
-            &options.generation,
-            &protected_inputs,
-        )?;
+        let graph = register_preview_inputs(options, &protected_inputs)?;
         let registered = apply_watches(&mut watcher, &graph.watch_dirs, &BTreeMap::new())?;
         (Some(watcher), graph, registered)
     } else {
@@ -201,13 +252,7 @@ where
     })?;
 
     let first_attempt = if options.watch {
-        let current = refresh_inputs(
-            &options.build,
-            options.assets.as_deref(),
-            &options.generation,
-            &declarations.latest,
-            &protected_inputs,
-        )?;
+        let current = refresh_preview_inputs(options, &declarations.latest, &protected_inputs)?;
         if control.is_cancelled() {
             return Ok(());
         }
@@ -244,13 +289,8 @@ where
         }
     };
     if options.watch {
-        let after_initial = refresh_inputs(
-            &options.build,
-            options.assets.as_deref(),
-            &options.generation,
-            &first_attempt.latest,
-            &protected_inputs,
-        )?;
+        let after_initial =
+            refresh_preview_inputs(options, &first_attempt.latest, &protected_inputs)?;
         if control.is_cancelled() {
             output.prune(&BTreeSet::new())?;
             return Ok(());
@@ -298,7 +338,7 @@ where
     let http_published = published.clone();
     let http_cancel = control.clone();
     let (http_error_tx, http_error_rx) = mpsc::channel();
-    let http_base = options.build.base_path.clone();
+    let http_base = options.base_path().to_owned();
     let mut lifetime = ServiceLifetime::new(control.clone(), watcher, output, registered_watches);
     let http_thread = thread::Builder::new()
         .name("akibiyori-preview-http".into())
@@ -314,7 +354,7 @@ where
     if control.is_cancelled() {
         return lifetime.shutdown();
     }
-    let root_url = public_url(address, &options.build.base_path, &first_route);
+    let root_url = public_url(address, options.base_path(), &first_route);
     if control.is_cancelled() {
         return lifetime.shutdown();
     }
@@ -406,13 +446,7 @@ where
         let force_reconcile = dirty_overflow.swap(false, Ordering::AcqRel);
         let mut changed = follow_up.required(false);
         if options.watch && (force_reconcile || Instant::now() >= next_reconcile) {
-            let current = refresh_inputs(
-                &options.build,
-                options.assets.as_deref(),
-                &options.generation,
-                &last_good,
-                protected_inputs,
-            )?;
+            let current = refresh_preview_inputs(options, &last_good, protected_inputs)?;
             if control.is_cancelled() {
                 break;
             }
@@ -435,13 +469,8 @@ where
             match event_rx.recv_timeout(timeout) {
                 Ok(WatchMessage::Error(error)) => {
                     if expected_watch_race(&error) {
-                        let current = refresh_inputs(
-                            &options.build,
-                            options.assets.as_deref(),
-                            &options.generation,
-                            &last_good,
-                            protected_inputs,
-                        )?;
+                        let current =
+                            refresh_preview_inputs(options, &last_good, protected_inputs)?;
                         if control.is_cancelled() {
                             break;
                         }
@@ -462,13 +491,7 @@ where
                     if !event_is_relevant(&event, declarations) {
                         continue;
                     }
-                    let current = refresh_inputs(
-                        &options.build,
-                        options.assets.as_deref(),
-                        &options.generation,
-                        &last_good,
-                        protected_inputs,
-                    )?;
+                    let current = refresh_preview_inputs(options, &last_good, protected_inputs)?;
                     if control.is_cancelled() {
                         break;
                     }
@@ -480,13 +503,7 @@ where
                     *declarations = current;
                 }
                 Ok(WatchMessage::Rescan) => {
-                    let current = refresh_inputs(
-                        &options.build,
-                        options.assets.as_deref(),
-                        &options.generation,
-                        &last_good,
-                        protected_inputs,
-                    )?;
+                    let current = refresh_preview_inputs(options, &last_good, protected_inputs)?;
                     if control.is_cancelled() {
                         break;
                     }
@@ -515,13 +532,7 @@ where
         let debounce_deadline = Instant::now() + Duration::from_millis(200);
         while !control.is_cancelled() && Instant::now() < debounce_deadline {
             if options.watch && Instant::now() >= next_reconcile {
-                let current = refresh_inputs(
-                    &options.build,
-                    options.assets.as_deref(),
-                    &options.generation,
-                    &last_good,
-                    protected_inputs,
-                )?;
+                let current = refresh_preview_inputs(options, &last_good, protected_inputs)?;
                 if control.is_cancelled() {
                     break;
                 }
@@ -540,13 +551,8 @@ where
             match event_rx.recv_timeout(wait) {
                 Ok(WatchMessage::Error(error)) => {
                     if expected_watch_race(&error) {
-                        let current = refresh_inputs(
-                            &options.build,
-                            options.assets.as_deref(),
-                            &options.generation,
-                            &last_good,
-                            protected_inputs,
-                        )?;
+                        let current =
+                            refresh_preview_inputs(options, &last_good, protected_inputs)?;
                         if control.is_cancelled() {
                             break;
                         }
@@ -564,13 +570,7 @@ where
                     }
                 }
                 Ok(WatchMessage::Event(event)) if event_is_relevant(&event, declarations) => {
-                    let current = refresh_inputs(
-                        &options.build,
-                        options.assets.as_deref(),
-                        &options.generation,
-                        &last_good,
-                        protected_inputs,
-                    )?;
+                    let current = refresh_preview_inputs(options, &last_good, protected_inputs)?;
                     if control.is_cancelled() {
                         break;
                     }
@@ -582,13 +582,7 @@ where
                     *declarations = current;
                 }
                 Ok(WatchMessage::Rescan) => {
-                    let current = refresh_inputs(
-                        &options.build,
-                        options.assets.as_deref(),
-                        &options.generation,
-                        &last_good,
-                        protected_inputs,
-                    )?;
+                    let current = refresh_preview_inputs(options, &last_good, protected_inputs)?;
                     if control.is_cancelled() {
                         break;
                     }
@@ -615,13 +609,7 @@ where
             continue;
         }
 
-        let attempt_graph = refresh_inputs(
-            &options.build,
-            options.assets.as_deref(),
-            &options.generation,
-            &last_good,
-            protected_inputs,
-        )?;
+        let attempt_graph = refresh_preview_inputs(options, &last_good, protected_inputs)?;
         if control.is_cancelled() {
             break;
         }
@@ -660,13 +648,7 @@ where
                 .prune(&pinned_generation_ids(generations))?;
             break;
         }
-        let after_build = refresh_inputs(
-            &options.build,
-            options.assets.as_deref(),
-            &options.generation,
-            &last_good,
-            protected_inputs,
-        )?;
+        let after_build = refresh_preview_inputs(options, &last_good, protected_inputs)?;
         let changed_during_build = measurement_changed(&attempt_graph, &after_build);
         follow_up.adopt_measurement(&mut observed, after_build.clone(), &BTreeSet::new());
         if control.is_cancelled() {
@@ -757,13 +739,7 @@ where
                     .record_failure(&directory.id)?;
                 // Advance to the post-failure filesystem state so an unchanged
                 // invalid author input does not trigger repeated builds.
-                let latest = refresh_inputs(
-                    &options.build,
-                    options.assets.as_deref(),
-                    &options.generation,
-                    &last_good,
-                    protected_inputs,
-                )?;
+                let latest = refresh_preview_inputs(options, &last_good, protected_inputs)?;
                 follow_up.adopt_measurement(&mut observed, latest.clone(), &BTreeSet::new());
                 *declarations = latest;
                 lifetime.update_watches(&declarations.watch_dirs)?;
@@ -976,16 +952,35 @@ fn build_generation_in(
     directory: &GenerationDirectory,
     protected_inputs: &ProtectedInputPolicy,
 ) -> Result<PublishedGeneration, Error> {
+    if matches!(&options.target, ServeTarget::Showcase(_)) && options.assets.is_some() {
+        return Err(Error::Invalid(
+            "external preview assets are not supported for composed showcases".into(),
+        ));
+    }
     if let Some(assets) = &options.assets {
         protected_inputs.check_asset_root(assets)?;
     }
-    let mut build = options.build.clone();
-    build.output = directory.root.join("build");
     let generation = options
         .generation
         .clone()
         .with_protected_inputs(protected_inputs.clone());
-    let report = build_with_options(&build, &generation)?;
+    let (served_dir, entry_route) = if let ServeTarget::Showcase(showcase) = &options.target {
+        let showcase = showcase
+            .clone()
+            .with_output(directory.root.join("build"))
+            .with_generation_options(generation.without_showcase());
+        let report =
+            crate::showcase_build::build_showcase_with_policy(&showcase, Some(protected_inputs))?;
+        (report.served_dir, report.entry_route)
+    } else if let ServeTarget::Project(project) = &options.target {
+        let mut build = project.clone();
+        build.output = directory.root.join("build");
+        let report = build_with_options(&build, &generation)?;
+        let entry_route = generated_entry_route(&report.source_dir)?;
+        (report.served_dir, entry_route)
+    } else {
+        unreachable!("the preview target match is exhaustive")
+    };
     if let Some(assets) = &options.assets {
         protected_inputs.check_asset_root(assets)?;
         let bound_assets = protected_inputs
@@ -994,27 +989,25 @@ fn build_generation_in(
         copy_assets(
             assets,
             bound_assets,
-            &report.served_dir,
+            &served_dir,
             protected_inputs.output_root(),
             protected_inputs,
         )?;
     }
-    let entry_route = generated_entry_route(&report.source_dir)?;
-    let served_metadata = fs::symlink_metadata(&report.served_dir)
-        .map_err(|error| Error::read(&report.served_dir, error))?;
+    let served_metadata =
+        fs::symlink_metadata(&served_dir).map_err(|error| Error::read(&served_dir, error))?;
     if !served_metadata.is_dir() || served_metadata.file_type().is_symlink() {
         return Err(Error::Invalid(format!(
             "generated preview site root must be a real directory: {}",
-            report.served_dir.display()
+            served_dir.display()
         )));
     }
-    let canonical_root = report
-        .served_dir
+    let canonical_root = served_dir
         .canonicalize()
-        .map_err(|error| Error::read(&report.served_dir, error))?;
+        .map_err(|error| Error::read(&served_dir, error))?;
     Ok(PublishedGeneration {
         canonical_root,
-        root: report.served_dir,
+        root: served_dir,
         id: directory.id.clone(),
         entry_route,
     })
@@ -1490,16 +1483,50 @@ struct DirectoryIdentity {
     canonical: PathBuf,
 }
 
-fn register_inputs(
-    build: &BuildOptions,
-    assets: Option<&Path>,
-    generation: &GenerationOptions,
+fn register_preview_inputs(
+    options: &ServeOptions,
     protected_inputs: &ProtectedInputPolicy,
 ) -> Result<InputGraph, Error> {
-    let declarations = discover_input_declarations(build, assets, generation, protected_inputs)?;
+    let declarations = discover_preview_input_declarations(options, protected_inputs)?;
     materialize_input_graph(protected_inputs, declarations.clone(), declarations)
 }
 
+fn refresh_preview_inputs(
+    options: &ServeOptions,
+    last_good: &crate::input::InputDeclarations,
+    protected_inputs: &ProtectedInputPolicy,
+) -> Result<InputGraph, Error> {
+    let latest = discover_preview_input_declarations(options, protected_inputs)?;
+    let scope = last_good.union(&latest);
+    materialize_input_graph(protected_inputs, scope, latest)
+}
+
+fn discover_preview_input_declarations(
+    options: &ServeOptions,
+    protected_inputs: &ProtectedInputPolicy,
+) -> Result<crate::input::InputDeclarations, Error> {
+    let mut declarations = match &options.target {
+        ServeTarget::Project(build) => discover_input_declarations(
+            build,
+            options.assets.as_deref(),
+            &options.generation,
+            protected_inputs,
+        )?,
+        ServeTarget::Showcase(_) => crate::input::InputDeclarations::default(),
+    };
+    if let ServeTarget::Showcase(showcase) = &options.target {
+        let inputs = crate::showcase::preview_manifest_inputs_with_policy(
+            showcase.manifest(),
+            Some(protected_inputs),
+        )?;
+        declarations.allowed.extend(inputs.allowed);
+        declarations.confined.extend(inputs.confined);
+        declarations.errors.extend(inputs.errors);
+    }
+    Ok(declarations)
+}
+
+#[cfg(test)]
 fn refresh_inputs(
     build: &BuildOptions,
     assets: Option<&Path>,
@@ -1572,6 +1599,7 @@ fn discover_input_declarations(
             Ok(inputs) => {
                 declarations.allowed.extend(inputs.allowed);
                 declarations.confined.extend(inputs.confined);
+                declarations.errors.extend(inputs.errors);
             }
             Err(error) => {
                 declarations

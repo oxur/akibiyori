@@ -87,7 +87,7 @@ The root output is `target/example/observatory-build/site`; the prefix output is
 
 The site introduces the [Observatory tutorial API](../../reference/) and its [two operations](../../reference/operations/). To follow a complete schema path, read the [walkthrough](../reading-an-observation/), open the generated [ObservationEnvelope](../../reference/models/catalog/ObservationEnvelope/) model, and follow the links to the selected observation variant and `Calibration.calibration_epoch`. The page-local [search view](../../search/) uses the generated content's own index.
 
-## Build the four-demo showcase
+## Build and preview the five-site showcase
 
 The complete local showcase combines project Docs with four separately built examples:
 
@@ -96,11 +96,20 @@ make demo-site
 make demo-site-prefix
 ```
 
-The outputs are `target/demo-site/root/site` and `target/demo-site/prefix/site`. The prefix tree includes `akibiyori-docs/`; for example, `site/akibiyori-docs/docs/index.html` maps to `/akibiyori-docs/docs/` when `site/` is the server root. The [project Docs overview](../) has the docs-only preview commands, and [Build and maintain](../maintenance/) explains the complete output mapping. The [demo hub](../../demos/) explains the separate Observatory, Scalar Galaxy, Kubernetes API Extensions and Swagger Petstore inputs. Each keeps its own contract, routes and Pagefind index.
+The outputs are `target/demo-site/root/site` and `target/demo-site/prefix/site`. The prefix tree includes `akibiyori-docs/`; for example, `site/akibiyori-docs/docs/index.html` maps to `/akibiyori-docs/docs/` when `site/` is the server root. One `build-showcase` call builds each owner through the normal pipeline and composes the resulting files after collision validation. Each owner keeps its own contracts, routes and Pagefind index. The [project Docs overview](../) has the docs-only preview commands, and [Build and maintain](../maintenance/) explains the complete output mapping.
+
+For an all-owner live preview with watched recovery, run:
+
+```sh
+make serve-demo-site
+make serve-demo-site-prefix
+```
+
+The first prints a Ready URL ending in `/docs/`; the second uses `/akibiyori-docs/docs/`. The service watches the manifest and all owners' declared configs, contracts, pages, icons and theme inputs. A valid edit publishes the whole composition; a later invalid edit reports `BuildFailed` while the last complete site stays available. Stop either preview with Ctrl+C before starting the other, or set `PREVIEW_PORT` to use another port.
 
 The composed Theme picker offers eighteen profiles sorted alphabetically by displayed label. Pacific's labels correspond to the stable `pacific-day` and `pacific-night` IDs. It starts on Maple & Mist Light, and the saved Theme choice is shared by root members and separately by prefix members. The standalone `make docs` target builds Akibiyori Docs alone with its existing Fuma Dark default; standalone Botanist targets keep the Observatory's two-profile Botanist Night/Day Deploy pair and System mode.
 
-To assemble another valid manifest, set `SHOWCASE_MANIFEST=/path/to/manifest.json` before the Make target; the script verifies all five fixed owner IDs before replacing a previous owned output. These commands build local static examples and make no network request to an example API.
+To assemble another valid manifest, set `SHOWCASE_MANIFEST=/path/to/manifest.json` before a static Make target; it requires the same five fixed owner IDs. The script builds a candidate in a fresh sibling directory and replaces a previous marked output only after the complete composition succeeds. These commands build local static examples and make no network request to an example API.
 
 <h2 id="build-a-botanist-demo-from-an-external-copy">Build a Botanist Demo from an external copy</h2>
 

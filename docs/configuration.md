@@ -93,7 +93,23 @@ akibiyori build \
   --showcase-expected-sites docs,observatory,planets,kubernetes,petstore
 ```
 
-The pair is optional on `generate`, `build`, and `serve`; omitting both preserves the ordinary single-site build, and supplying only one is an error. Rust callers use `ShowcaseOptions { manifest, site }` with `generate_with_showcase`, `build_with_showcase`, or through `ServeOptions::with_generation_options`. Existing `generate`, `build`, and `BuildOptions` callers do not need to change.
+The pair is optional on `generate`, `build`, and `serve`; omitting both preserves the ordinary single-site build, and supplying only one is an error. Rust callers use `ShowcaseOptions { manifest, site }` with `generate_with_showcase`, `build_with_showcase`, or through `ServeOptions::with_generation_options`. Existing `generate`, `build`, and `BuildOptions` callers do not need to change. These selected-member commands render shared Showcase navigation/theme context while building only the named owner.
+
+To build and compose every manifest owner, use `build-showcase`:
+
+```sh
+akibiyori build-showcase \
+  --manifest akibiyori-showcase.json \
+  --output target/showcase \
+  --base-path /preview \
+  --showcase-expected-sites docs,observatory,planets,kubernetes,petstore
+```
+
+Each member is generated, built and indexed through the ordinary pipeline into its own `builds/<stage>/` directory. The output's `site/` contains the validated merge; a member error names its owner and retains the underlying typed error. `ShowcaseBuildOptions::new(manifest, output).with_base_path(prefix)` and `build_showcase(&options)` expose the same operation to library callers. `ShowcaseBuildReport` returns the per-owner `BuildReport`s, the unprefixed site root, the served directory, and the Docs owner's mount-plus-entry route. The global prefix is applied once to each member's own mount.
+
+With the `live-preview` feature, `serve-showcase` builds and serves the whole composition. Rust callers can use `ServeOptions::for_showcase(showcase_options)` and override generation settings with `.with_generation_options(...)`. It watches the manifest, every current member config and each typed authored input. Later invalid manifests or member inputs report `BuildFailed` while the last complete composition stays available for repair. You can reuse the same manifest and base path after a member or Docs owner changes. This whole-showcase target does not support the separate `--assets` directory option.
+
+The first-party Make workflows use the complete composition: `make serve-demo-site` serves the root hub and `make serve-demo-site-prefix` serves it beneath `/akibiyori-docs/`. The static `make demo-site` recipes call `build-showcase` once and stage a replacement beside the existing owned output before swapping it into place.
 
 `--showcase-expected-sites` is an optional comma-delimited exact set for a caller that owns a fixed assembly. Empty IDs, duplicate IDs, missing or extra manifest members, or using the constraint without showcase context fail before output writes. General showcase generation can omit the constraint. Rust callers can compose it with `GenerationOptions::with_showcase_expected_sites(Vec<String>)`.
 

@@ -142,33 +142,6 @@ fi
 site_ids='docs observatory planets kubernetes petstore'
 expected_sites=$(printf '%s\n' $site_ids | paste -sd, -)
 
-site_config_and_mount() {
-  case "$1" in
-    docs) printf '%s\n' 'akibiyori-docs.json' '' ;;
-    observatory) printf '%s\n' 'examples/observatory/config.json' '/demos/observatory' ;;
-    planets) printf '%s\n' 'examples/planets.json' '/demos/planets' ;;
-    kubernetes) printf '%s\n' 'examples/kubernetes/config.json' '/demos/kubernetes' ;;
-    petstore) printf '%s\n' 'examples/petstore/config.json' '/demos/petstore' ;;
-    *) printf 'unsupported fixed showcase site: %s\n' "$1" >&2; return 1 ;;
-  esac
-}
-
-preflight_root=$(mktemp -d "${TMPDIR:-/tmp}/akibiyori-showcase-preflight.XXXXXX")
-trap 'rm -rf "$preflight_root"' EXIT HUP INT TERM
-
-preflight_site() {
-  site_id=$1
-  site_config_and_mount "$site_id" > "$preflight_root/owner"
-  config=$(sed -n '1p' "$preflight_root/owner")
-  mount=$(sed -n '2p' "$preflight_root/owner")
-  full_mount="$base_path$mount"
-  "$AKIBIYORI" generate --config "$repo_root/$config" --output "$preflight_root/$site_id/source" --base-path "$full_mount" --showcase-manifest "$SHOWCASE_MANIFEST" --showcase-site "$site_id" --showcase-expected-sites "$expected_sites"
-}
-
-for site_id in $site_ids; do
-  preflight_site "$site_id"
-done
-
 mkdir -p "$output_parent"
 output_parent=$(CDPATH= cd -- "$output_parent" && pwd -P) || {
   printf 'cannot resolve created output parent: %s\n' "$requested_output" >&2
@@ -182,77 +155,142 @@ if [ -L "$output" ]; then
   exit 1
 elif [ -e "$output" ]; then
   if [ ! -d "$output" ] || ! marker_matches "$marker" "$marker_value"; then
-    printf 'refusing to remove unowned output: %s\n' "$output" >&2
+    printf 'refusing to replace unowned output: %s\n' "$output" >&2
     exit 1
   fi
 elif [ -e "$marker" ] || [ -L "$marker" ]; then
   if ! marker_matches "$marker" "$marker_value"; then
-    printf 'refusing to remove unowned marker: %s\n' "$marker" >&2
+    printf 'refusing to replace unowned marker: %s\n' "$marker" >&2
     exit 1
   fi
 fi
 
-if [ -e "$output" ]; then
-  rm -rf "$output"
-fi
-if [ -e "$marker" ] || [ -L "$marker" ]; then
-  rm -f "$marker"
-fi
-mkdir -p "$output/builds" "$output/site"
+had_output=no
+[ -e "$output" ] && had_output=yes
+had_marker=no
+[ -e "$marker" ] && had_marker=yes
+stage_root=$(mktemp -d "$output_parent/.akibiyori-demo-site.XXXXXX")
+candidate="$stage_root/candidate"
+candidate_marker="$stage_root/candidate.owned"
+backup_output="$stage_root/previous-output"
+backup_marker="$stage_root/previous-marker"
+committed=no
+promoted_output=no
+promoted_marker=no
+preserve_stage=no
 
-build_site() {
-  config=$1
-  stage=$2
-  mount=$3
-  site_id=$4
-  full_mount="$base_path$mount"
-  "$AKIBIYORI" build --config "$repo_root/$config" --output "$stage" --base-path "$full_mount" --cobalt "$COBALT" --pagefind "$PAGEFIND" --showcase-manifest "$SHOWCASE_MANIFEST" --showcase-site "$site_id" --showcase-expected-sites "$expected_sites"
-}
-
-copy_site() {
-  source_site=$1
-  destination=$2
-  [ -d "$source_site" ] && [ ! -L "$source_site" ] || {
-    printf 'native site output is missing or unsafe: %s\n' "$source_site" >&2
-    return 1
-  }
-  if find "$source_site" -type l -print -quit | grep -q .; then
-    printf 'native site contains a symlink: %s\n' "$source_site" >&2
-    return 1
-  fi
-  if [ -L "$destination" ]; then
-    printf 'refusing symlink destination: %s\n' "$destination" >&2
-    return 1
-  fi
-  find "$source_site" -type d -print | while IFS= read -r source_dir; do
-    relative=${source_dir#"$source_site"}
-    target="$destination$relative"
-    if [ -e "$target" ] || [ -L "$target" ]; then
-      if [ -L "$target" ] || [ ! -d "$target" ]; then
-        printf 'site namespace collision at %s\n' "$target" >&2
-        exit 1
+cleanup() {
+  status=$?
+  trap - EXIT HUP INT TERM
+  set +e
+  if [ "$committed" != yes ]; then
+    rollback_failed=no
+    if [ "$promoted_output" = yes ] && [ -e "$output" ]; then
+      rm -rf "$output" || rollback_failed=yes
+    fi
+    if [ -e "$backup_output" ]; then
+      if [ -e "$output" ] || [ -L "$output" ]; then
+        rollback_failed=yes
+      else
+        mv -n "$backup_output" "$output"
+        [ -e "$backup_output" ] && rollback_failed=yes
       fi
     fi
-  done
-  find "$source_site" -type f -print | while IFS= read -r source_file; do
-    relative=${source_file#"$source_site"/}
-    target="$destination/$relative"
-    if [ -e "$target" ] || [ -L "$target" ]; then
-      printf 'site namespace collision at %s\n' "$target" >&2
-      exit 1
+    if [ "$promoted_marker" = yes ] && { [ -e "$marker" ] || [ -L "$marker" ]; }; then
+      rm -f "$marker" || rollback_failed=yes
     fi
-  done
-  mkdir -p "$destination"
-  cp -R "$source_site"/. "$destination"/
+    if [ -e "$backup_marker" ]; then
+      if [ -e "$marker" ] || [ -L "$marker" ]; then
+        rollback_failed=yes
+      else
+        mv -n "$backup_marker" "$marker"
+        [ -e "$backup_marker" ] && rollback_failed=yes
+      fi
+    fi
+    if [ "$rollback_failed" = yes ]; then
+      preserve_stage=yes
+      printf 'could not fully restore the previous demo-site output; recovery files retained at %s\n' "$stage_root" >&2
+    fi
+  fi
+  if [ "$preserve_stage" != yes ]; then
+    rm -rf "$stage_root"
+  fi
+  exit "$status"
 }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
-for site_id in $site_ids; do
-  site_config_and_mount "$site_id" > "$preflight_root/owner"
-  config=$(sed -n '1p' "$preflight_root/owner")
-  mount=$(sed -n '2p' "$preflight_root/owner")
-  build_site "$config" "$output/builds/$site_id" "$mount" "$site_id"
-  copy_site "$output/builds/$site_id/site" "$output/site"
-done
+mkdir "$candidate"
+if "$AKIBIYORI" build-showcase \
+  --manifest "$SHOWCASE_MANIFEST" \
+  --output "$candidate" \
+  --base-path "$base_path" \
+  --cobalt "$COBALT" \
+  --pagefind "$PAGEFIND" \
+  --showcase-expected-sites "$expected_sites"; then
+  :
+else
+  build_status=$?
+  exit "$build_status"
+fi
+[ -d "$candidate/site" ] && [ ! -L "$candidate/site" ] || {
+  printf 'composed site output is missing or unsafe: %s\n' "$candidate/site" >&2
+  exit 1
+}
+if find "$candidate/site" -type l -print -quit | grep -q .; then
+  printf 'composed site contains a symlink: %s\n' "$candidate/site" >&2
+  exit 1
+fi
+printf '%s\n' "$marker_value" > "$candidate_marker"
 
-printf '%s\n' "$marker_value" > "$marker"
+if [ "$had_output" = yes ]; then
+  [ -d "$output" ] && [ ! -L "$output" ] && marker_matches "$marker" "$marker_value" || {
+    printf 'owned output changed during build; refusing replacement: %s\n' "$output" >&2
+    exit 1
+  }
+elif [ -e "$output" ] || [ -L "$output" ]; then
+  printf 'output appeared during build; refusing replacement: %s\n' "$output" >&2
+  exit 1
+fi
+if [ "$had_marker" = yes ]; then
+  marker_matches "$marker" "$marker_value" || {
+    printf 'owned marker changed during build; refusing replacement: %s\n' "$marker" >&2
+    exit 1
+  }
+elif [ -e "$marker" ] || [ -L "$marker" ]; then
+  printf 'marker appeared during build; refusing replacement: %s\n' "$marker" >&2
+  exit 1
+fi
+
+if [ "$had_output" = yes ]; then
+  mv -n "$output" "$backup_output"
+  [ ! -e "$output" ] && [ -e "$backup_output" ] || {
+    printf 'could not move owned output into the private staging area\n' >&2
+    exit 1
+  }
+fi
+if [ "$had_marker" = yes ]; then
+  mv -n "$marker" "$backup_marker"
+  [ ! -e "$marker" ] && [ -e "$backup_marker" ] || {
+    printf 'could not move owned marker into the private staging area\n' >&2
+    exit 1
+  }
+fi
+if [ -e "$output" ] || [ -L "$output" ] || [ -e "$marker" ] || [ -L "$marker" ]; then
+  printf 'final output path changed during promotion; refusing replacement\n' >&2
+  exit 1
+fi
+mv -n "$candidate" "$output"
+[ ! -e "$candidate" ] && [ -d "$output" ] || {
+  printf 'could not promote staged output without replacement\n' >&2
+  exit 1
+}
+promoted_output=yes
+mv -n "$candidate_marker" "$marker"
+[ ! -e "$candidate_marker" ] && [ -f "$marker" ] || {
+  printf 'could not promote staged ownership marker without replacement\n' >&2
+  exit 1
+}
+promoted_marker=yes
+committed=yes
 printf 'assembled native site: %s\n' "$output/site"
