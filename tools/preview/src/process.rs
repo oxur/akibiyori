@@ -1,4 +1,5 @@
 use std::fs::{self, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -15,6 +16,8 @@ use serde::Deserialize;
 use crate::supervisor::{Options, Result};
 
 const MAX_OUTPUT_LINE: usize = 1024 * 1024;
+const REPOSITORY_OWNER_MARKER: &str = ".akibiyori-preview-repository-owner";
+const REPOSITORY_OWNER_PREFIX: &[u8] = b"akibiyori-preview-repository-v1\n";
 
 #[derive(Debug)]
 pub(crate) struct SpawnFailure {
@@ -285,6 +288,9 @@ where
         }
     }
 
+    let engine_target = options.engine_target.canonicalize()?;
+    let cargo_target = repository_target(&engine_target, &options.repo)?;
+
     let mut command = Command::new(&options.cargo);
     command
         .current_dir(&options.repo)
@@ -296,7 +302,7 @@ where
         .arg("akibiyori")
         .arg("--message-format=json-render-diagnostics")
         .arg("--target-dir")
-        .arg(&options.engine_target)
+        .arg(&cargo_target)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     let mut child = spawn_group(command, OutputKind::Cargo)?;
@@ -358,9 +364,12 @@ where
             artifact = Some(executable);
         }
     }
-    let artifact = artifact
-        .filter(|path| path.is_file())
-        .ok_or("Cargo succeeded without an akibiyori binary artifact")?;
+    let artifact = artifact.ok_or("Cargo succeeded without an akibiyori binary artifact")?;
+    let artifact = if artifact.is_absolute() {
+        artifact
+    } else {
+        options.repo.join(artifact)
+    };
     let artifact_metadata = fs::symlink_metadata(&artifact)?;
     if !artifact_metadata.is_file() || artifact_metadata.file_type().is_symlink() {
         return Err(format!(
@@ -369,7 +378,16 @@ where
         )
         .into());
     }
-    let mut source = fs::File::open(artifact)?;
+    let artifact = artifact.canonicalize()?;
+    if !artifact.starts_with(&cargo_target) {
+        return Err(format!(
+            "refusing Cargo artifact outside this repository's engine namespace (expected under {}, got {})",
+            cargo_target.display(),
+            artifact.display()
+        )
+        .into());
+    }
+    let mut source = fs::File::open(&artifact)?;
     let mut destination = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -384,6 +402,129 @@ where
         drop(destination);
         let _ = fs::remove_file(immutable_binary);
         return Err(error.into());
+    }
+    Ok(())
+}
+
+fn repository_target(engine_target: &Path, repo: &Path) -> Result<PathBuf> {
+    let repository_bytes = repo.as_os_str().as_encoded_bytes();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    repository_bytes.hash(&mut hasher);
+    let namespace = engine_target.join(format!("akibiyori-preview-repo-{:016x}", hasher.finish()));
+    let marker = namespace.join(REPOSITORY_OWNER_MARKER);
+    let mut expected_owner = REPOSITORY_OWNER_PREFIX.to_vec();
+    expected_owner.extend_from_slice(repository_bytes);
+
+    match fs::symlink_metadata(&namespace) {
+        Ok(_) => validate_repository_target(&namespace, &marker, &expected_owner)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match fs::create_dir(&namespace) {
+                Ok(()) => {
+                    let mut owner = match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&marker)
+                    {
+                        Ok(owner) => owner,
+                        Err(error) => {
+                            let cleanup = match fs::remove_dir(&namespace) {
+                                Ok(()) => {
+                                    "the newly created empty namespace was removed".to_owned()
+                                }
+                                Err(cleanup_error) => format!(
+                                    "namespace retained at {} (empty-directory cleanup failed: {cleanup_error})",
+                                    namespace.display()
+                                ),
+                            };
+                            return Err(format!(
+                                "could not create repository owner marker {}: {error}; {cleanup}",
+                                marker.display()
+                            )
+                            .into());
+                        }
+                    };
+                    if let Err(error) = owner.write_all(&expected_owner) {
+                        return Err(format!(
+                            "could not write repository owner marker {}; namespace retained at {}: {error}",
+                            marker.display(),
+                            namespace.display()
+                        )
+                        .into());
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    validate_repository_target(&namespace, &marker, &expected_owner)?;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "could not create repository engine namespace {}: {error}",
+                        namespace.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        Err(error) => {
+            return Err(format!(
+                "could not inspect repository engine namespace {}: {error}",
+                namespace.display()
+            )
+            .into());
+        }
+    }
+
+    validate_repository_target(&namespace, &marker, &expected_owner)?;
+    let engine_target = engine_target.canonicalize()?;
+    let namespace = namespace.canonicalize()?;
+    if !namespace.starts_with(&engine_target) {
+        return Err(format!(
+            "repository engine namespace escaped the configured cache base (base {}, namespace {})",
+            engine_target.display(),
+            namespace.display()
+        )
+        .into());
+    }
+    Ok(namespace)
+}
+
+fn validate_repository_target(
+    namespace: &Path,
+    marker: &Path,
+    expected_owner: &[u8],
+) -> Result<()> {
+    let namespace_metadata = fs::symlink_metadata(namespace)?;
+    if !namespace_metadata.is_dir() || namespace_metadata.file_type().is_symlink() {
+        return Err(format!(
+            "refusing non-directory or symlink repository engine namespace {}",
+            namespace.display()
+        )
+        .into());
+    }
+    let marker_metadata = fs::symlink_metadata(marker).map_err(|error| {
+        format!(
+            "could not inspect repository owner marker {}: {error}",
+            marker.display()
+        )
+    })?;
+    if !marker_metadata.is_file() || marker_metadata.file_type().is_symlink() {
+        return Err(format!(
+            "refusing non-file or symlink repository owner marker {}",
+            marker.display()
+        )
+        .into());
+    }
+    let owner = fs::read(marker).map_err(|error| {
+        format!(
+            "could not read repository owner marker {}: {error}",
+            marker.display()
+        )
+    })?;
+    if owner != expected_owner {
+        return Err(format!(
+            "repository engine namespace owner mismatch or hash collision at {}",
+            namespace.display()
+        )
+        .into());
     }
     Ok(())
 }

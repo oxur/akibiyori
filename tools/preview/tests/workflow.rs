@@ -34,14 +34,24 @@ fn real_repository_changes_rebuild_keep_last_good_and_cleanup() {
         .expect("copy real public source while excluding generated/private paths");
 
     let supervisor_target = workspace_root.join("supervisor-state");
-    let engine_target = std::env::var_os("DEV_ENGINE_TARGET")
+    let engine_base = std::env::var_os("DEV_ENGINE_TARGET")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("target/development/engine"));
-    let engine_target = if engine_target.is_absolute() {
-        engine_target
+    let engine_base = if engine_base.is_absolute() {
+        engine_base
     } else {
-        source_root.join(engine_target)
+        source_root.join(engine_base)
     };
+    fs::create_dir_all(&engine_base).expect("create selected root engine cache base");
+    let engine_base = engine_base
+        .canonicalize()
+        .expect("canonical selected root engine cache base");
+    let engine_cache = tempfile::tempdir_in(&engine_base)
+        .expect("fresh fixture-specific real engine cache beneath selected base");
+    let engine_target = engine_cache
+        .path()
+        .canonicalize()
+        .expect("canonical fixture-specific engine cache");
     let cargo = std::env::var_os("CARGO")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("cargo"));
@@ -115,6 +125,20 @@ fn real_repository_changes_rebuild_keep_last_good_and_cleanup() {
         "actual Pagefind bundle should return success"
     );
 
+    let stylesheet = repository.join("theme/css/akibiyori.css");
+    let original_css = fs::read(&stylesheet).expect("read copied source CSS before edits");
+    let initial_css_response = response_bytes(front, "/css/akibiyori.css")
+        .expect("read actual initial CSS response through the stable front");
+    assert!(
+        initial_css_response.starts_with(b"HTTP/1.1 200"),
+        "actual initial CSS response should return success"
+    );
+    assert_eq!(
+        response_body(&initial_css_response).expect("actual initial CSS response has a body"),
+        original_css.as_slice(),
+        "initial served CSS bytes match the copied source before any fixture edit"
+    );
+
     let render_path = repository.join("src/render.rs");
     let original_render = fs::read_to_string(&render_path).expect("read copied Rust renderer");
     assert!(
@@ -129,7 +153,6 @@ fn real_repository_changes_rebuild_keep_last_good_and_cleanup() {
     fs::write(&render_path, changed_render)
         .expect("write renderer marker only in copied repository");
 
-    let stylesheet = repository.join("theme/css/akibiyori.css");
     let mut css = fs::read_to_string(&stylesheet).expect("read copied embedded stylesheet");
     css.push_str(&format!("\n/* {CSS_MARKER} */\n"));
     fs::write(&stylesheet, css).expect("write first embedded CSS witness in copied repository");
@@ -453,7 +476,7 @@ fn front_address(url: &str) -> Result<SocketAddr, String> {
         .map_err(|error| format!("invalid Ready authority {authority}: {error}"))
 }
 
-fn response_text(address: SocketAddr, path: &str) -> std::io::Result<String> {
+fn response_bytes(address: SocketAddr, path: &str) -> std::io::Result<Vec<u8>> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     write!(
@@ -462,7 +485,21 @@ fn response_text(address: SocketAddr, path: &str) -> std::io::Result<String> {
     )?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response)?;
-    Ok(String::from_utf8_lossy(&response).into_owned())
+    Ok(response)
+}
+
+fn response_body(response: &[u8]) -> std::io::Result<&[u8]> {
+    let Some(separator) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP response has no header/body separator",
+        ));
+    };
+    Ok(&response[separator + 4..])
+}
+
+fn response_text(address: SocketAddr, path: &str) -> std::io::Result<String> {
+    response_bytes(address, path).map(|response| String::from_utf8_lossy(&response).into_owned())
 }
 
 fn wait_response_contains(
