@@ -25,11 +25,15 @@ fn real_repository_changes_rebuild_keep_last_good_and_cleanup() {
         .canonicalize()
         .expect("canonical public repository");
     let workspace = tempfile::tempdir().expect("fresh copied-repository workspace");
-    let repository = workspace.path().join("akibiyori-copy");
+    let workspace_root = workspace
+        .path()
+        .canonicalize()
+        .expect("canonical fresh copied-repository workspace");
+    let repository = workspace_root.join("akibiyori-copy");
     copy_public_tree(&source_root, &repository, Path::new(""))
         .expect("copy real public source while excluding generated/private paths");
 
-    let supervisor_target = workspace.path().join("supervisor-state");
+    let supervisor_target = workspace_root.join("supervisor-state");
     let engine_target = std::env::var_os("DEV_ENGINE_TARGET")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("target/development/engine"));
@@ -67,9 +71,13 @@ fn real_repository_changes_rebuild_keep_last_good_and_cleanup() {
     let (sender, receiver) = mpsc::channel();
     let run_stop = Arc::clone(&stop);
     let join = thread::spawn(move || {
-        run(options, run_stop, move |event| {
+        let result = run(options, run_stop, move |event| {
             let _ = sender.send(event);
-        })
+        });
+        if let Err(error) = &result {
+            eprintln!("workflow supervisor returned error: {error}");
+        }
+        result
     });
     let mut running = Running {
         stop,
@@ -345,7 +353,7 @@ fn real_repository_changes_rebuild_keep_last_good_and_cleanup() {
     assert_eq!(events.cargo_started_count(), cargo_before_authored_edit);
     assert_eq!(events.latest_ready_pid(), Some(stable_pid));
 
-    let sentinel_target = workspace.path().join("unowned-output");
+    let sentinel_target = workspace_root.join("unowned-output");
     fs::create_dir_all(&sentinel_target).expect("sentinel root");
     let sentinel = sentinel_target.join("user-data.txt");
     fs::write(&sentinel, b"keep me\n").expect("write unknown output sentinel");
@@ -360,7 +368,7 @@ fn real_repository_changes_rebuild_keep_last_good_and_cleanup() {
         String::new(),
         String::new(),
         sentinel_target.clone(),
-        workspace.path().join("other-engine"),
+        workspace_root.join("other-engine"),
         repository.clone(),
     )
     .expect("valid options for ownership refusal");
