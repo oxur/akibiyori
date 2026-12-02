@@ -127,16 +127,24 @@ fn real_repository_changes_rebuild_keep_last_good_and_cleanup() {
 
     let stylesheet = repository.join("theme/css/akibiyori.css");
     let original_css = fs::read(&stylesheet).expect("read copied source CSS before edits");
-    let initial_css_response = response_bytes(front, "/css/akibiyori.css")
+    let initial_css_response = response_bytes(front, "/css/akibiyori.css", "HTTP/1.0")
         .expect("read actual initial CSS response through the stable front");
     assert!(
-        initial_css_response.starts_with(b"HTTP/1.1 200"),
+        initial_css_response.starts_with(b"HTTP/1.0 200"),
         "actual initial CSS response should return success"
     );
-    assert_eq!(
-        response_body(&initial_css_response).expect("actual initial CSS response has a body"),
-        original_css.as_slice(),
-        "initial served CSS bytes match the copied source before any fixture edit"
+    assert!(
+        !response_has_header(&initial_css_response, b"Transfer-Encoding")
+            .expect("inspect actual initial CSS response headers"),
+        "HTTP/1.0 initial CSS response should have identity transfer framing"
+    );
+    let initial_css_body =
+        response_body(&initial_css_response).expect("actual initial CSS response has a body");
+    assert!(
+        initial_css_body == original_css.as_slice(),
+        "initial served CSS bytes differ from copied source before edits (served {} bytes, source {} bytes)",
+        initial_css_body.len(),
+        original_css.len()
     );
 
     let render_path = repository.join("src/render.rs");
@@ -476,30 +484,50 @@ fn front_address(url: &str) -> Result<SocketAddr, String> {
         .map_err(|error| format!("invalid Ready authority {authority}: {error}"))
 }
 
-fn response_bytes(address: SocketAddr, path: &str) -> std::io::Result<Vec<u8>> {
+fn response_bytes(address: SocketAddr, path: &str, http_version: &str) -> std::io::Result<Vec<u8>> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3))?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+        "GET {path} {http_version}\r\nHost: {address}\r\nConnection: close\r\n\r\n"
     )?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response)?;
     Ok(response)
 }
 
+fn response_header_end(response: &[u8]) -> std::io::Result<usize> {
+    response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP response has no header/body separator",
+            )
+        })
+}
+
 fn response_body(response: &[u8]) -> std::io::Result<&[u8]> {
-    let Some(separator) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "HTTP response has no header/body separator",
-        ));
-    };
+    let separator = response_header_end(response)?;
     Ok(&response[separator + 4..])
 }
 
+fn response_has_header(response: &[u8], name: &[u8]) -> std::io::Result<bool> {
+    let separator = response_header_end(response)?;
+    Ok(response[..separator]
+        .split(|byte| *byte == b'\n')
+        .any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            line.iter()
+                .position(|byte| *byte == b':')
+                .is_some_and(|colon| line[..colon].eq_ignore_ascii_case(name))
+        }))
+}
+
 fn response_text(address: SocketAddr, path: &str) -> std::io::Result<String> {
-    response_bytes(address, path).map(|response| String::from_utf8_lossy(&response).into_owned())
+    response_bytes(address, path, "HTTP/1.1")
+        .map(|response| String::from_utf8_lossy(&response).into_owned())
 }
 
 fn wait_response_contains(
