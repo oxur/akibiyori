@@ -2,6 +2,7 @@ CARGO ?= cargo
 export CARGO_TARGET_DIR := target/observatory-public
 COBALT ?=
 PAGEFIND ?=
+TEST_THREADS ?= 1
 EXAMPLE_ROOT := examples/observatory
 EXAMPLE_OUTPUT := target/example/observatory-build
 EXAMPLE_MARKER := target/example/observatory-build.owned
@@ -101,14 +102,14 @@ check:
 	$(CARGO) fmt --all -- --check
 	$(CARGO) check --locked
 	$(CARGO) clippy --locked --all-targets -- -D warnings
-	COBALT="$(COBALT)" PAGEFIND="$(PAGEFIND)" $(CARGO) test --locked
+	COBALT="$(COBALT)" PAGEFIND="$(PAGEFIND)" $(CARGO) test --locked -- --test-threads="$(TEST_THREADS)"
 	$(CARGO) doc --locked --no-deps
 
 package-check:
 	$(CARGO) test --locked --test packaged_consumer -- --nocapture
 
 test:
-	$(CARGO) test --locked
+	$(CARGO) test --locked -- --test-threads="$(TEST_THREADS)"
 
 example:
 	@if [ -e "$(EXAMPLE_OUTPUT)" ] || [ -L "$(EXAMPLE_OUTPUT)" ]; then \
