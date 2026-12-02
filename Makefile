@@ -1,5 +1,8 @@
 CARGO ?= cargo
 export CARGO_TARGET_DIR := target/observatory-public
+export CARGO
+DEV_SUPERVISOR_TARGET ?= target/development/supervisor
+DEV_ENGINE_TARGET ?= target/development/engine
 COBALT ?=
 PAGEFIND ?=
 TEST_THREADS ?= 1
@@ -88,6 +91,10 @@ PREVIEW_DOCS_OUTPUT := target/preview/docs
 PREVIEW_DOCS_PREFIX_OUTPUT := target/preview/docs-prefix
 PREVIEW_SHOWCASE_OUTPUT := target/preview/showcase
 PREVIEW_SHOWCASE_PREFIX_OUTPUT := target/preview/showcase-prefix
+DEV_DOCS_OUTPUT ?= target/development/docs
+DEV_DOCS_PREFIX_OUTPUT ?= target/development/docs-prefix
+DEV_SHOWCASE_OUTPUT ?= target/development/showcase
+DEV_SHOWCASE_PREFIX_OUTPUT ?= target/development/showcase-prefix
 SHOWCASE_MANIFEST ?= akibiyori-showcase.json
 
 .PHONY: icons compile fmt check test docs docs-prefix serve-docs serve-docs-prefix serve-demo-site serve-demo-site-prefix demo-site demo-site-prefix example example-prefix package-check reference-example reference-example-prefix planets-example planets-example-prefix kubernetes-example kubernetes-example-prefix petstore-example petstore-example-prefix clean-example theme-example theme-example-prefix clean-theme-example theme-builtin-example theme-builtin-example-prefix clean-theme-builtin-example theme-pair-example theme-pair-example-prefix clean-theme-pair-example theme-demo-example theme-demo-example-prefix clean-theme-demo-example planets-light-example planets-light-example-prefix clean-planets-light-example planets-system-example planets-system-example-prefix clean-planets-system-example house-example house-example-prefix forest-example forest-example-prefix botanist-example botanist-example-prefix clean-botanist-example pacific-example pacific-example-prefix clean-pacific-example
@@ -100,12 +107,17 @@ icons:
 
 fmt:
 	$(CARGO) fmt --all
+	$(CARGO) fmt --manifest-path tools/preview/Cargo.toml --all
 
 check:
 	$(CARGO) fmt --all -- --check
+	$(CARGO) fmt --manifest-path tools/preview/Cargo.toml --all -- --check
 	$(CARGO) check --locked
 	$(CARGO) clippy --locked --all-targets -- -D warnings
 	COBALT="$(COBALT)" PAGEFIND="$(PAGEFIND)" $(CARGO) test --locked -- --test-threads="$(TEST_THREADS)"
+	$(CARGO) check --locked --manifest-path tools/preview/Cargo.toml --target-dir "$(DEV_SUPERVISOR_TARGET)"
+	$(CARGO) clippy --locked --all-targets --manifest-path tools/preview/Cargo.toml --target-dir "$(DEV_SUPERVISOR_TARGET)" -- -D warnings
+	COBALT="$(COBALT)" PAGEFIND="$(PAGEFIND)" DEV_ENGINE_TARGET="$(DEV_ENGINE_TARGET)" $(CARGO) test --locked --manifest-path tools/preview/Cargo.toml --target-dir "$(DEV_SUPERVISOR_TARGET)" -- --test-threads="$(TEST_THREADS)"
 	$(CARGO) doc --locked --no-deps
 
 package-check:
@@ -590,18 +602,18 @@ docs-prefix:
 # These long-running recipes use separate owner-marked preview roots. Ctrl-C stops
 # the CLI; PREVIEW_HOST/PREVIEW_PORT can select a different local address.
 serve-docs:
-	$(CARGO) run --locked -- serve --config akibiyori-docs.json --output "$(PREVIEW_DOCS_OUTPUT)" --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)"
+	$(CARGO) run --locked --manifest-path tools/preview/Cargo.toml --target-dir "$(DEV_SUPERVISOR_TARGET)" -- --repo . --config akibiyori-docs.json --prefix "" --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)" --cargo "$(CARGO)" --supervisor-target "$(DEV_DOCS_OUTPUT)" --engine-target "$(DEV_ENGINE_TARGET)"
 
 serve-docs-prefix:
-	$(CARGO) run --locked -- serve --config akibiyori-docs.json --output "$(PREVIEW_DOCS_PREFIX_OUTPUT)" --base-path /akibiyori-docs --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)"
+	$(CARGO) run --locked --manifest-path tools/preview/Cargo.toml --target-dir "$(DEV_SUPERVISOR_TARGET)" -- --repo . --config akibiyori-docs.json --prefix /akibiyori-docs --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)" --cargo "$(CARGO)" --supervisor-target "$(DEV_DOCS_PREFIX_OUTPUT)" --engine-target "$(DEV_ENGINE_TARGET)"
 
 # Build and serve the complete five-owner showcase at the domain root or below
 # one shared prefix.
 serve-demo-site:
-	$(CARGO) run --locked -- serve-showcase --manifest "$(SHOWCASE_MANIFEST)" --output "$(PREVIEW_SHOWCASE_OUTPUT)" --showcase-expected-sites docs,observatory,planets,kubernetes,petstore --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)"
+	$(CARGO) run --locked --manifest-path tools/preview/Cargo.toml --target-dir "$(DEV_SUPERVISOR_TARGET)" -- --repo . --manifest "$(SHOWCASE_MANIFEST)" --prefix "" --expected-site docs --expected-site observatory --expected-site planets --expected-site kubernetes --expected-site petstore --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)" --cargo "$(CARGO)" --supervisor-target "$(DEV_SHOWCASE_OUTPUT)" --engine-target "$(DEV_ENGINE_TARGET)"
 
 serve-demo-site-prefix:
-	$(CARGO) run --locked -- serve-showcase --manifest "$(SHOWCASE_MANIFEST)" --output "$(PREVIEW_SHOWCASE_PREFIX_OUTPUT)" --base-path /akibiyori-docs --showcase-expected-sites docs,observatory,planets,kubernetes,petstore --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)"
+	$(CARGO) run --locked --manifest-path tools/preview/Cargo.toml --target-dir "$(DEV_SUPERVISOR_TARGET)" -- --repo . --manifest "$(SHOWCASE_MANIFEST)" --prefix /akibiyori-docs --expected-site docs --expected-site observatory --expected-site planets --expected-site kubernetes --expected-site petstore --host "$(PREVIEW_HOST)" --port "$(PREVIEW_PORT)" --cobalt "$(COBALT)" --pagefind "$(PAGEFIND)" --cargo "$(CARGO)" --supervisor-target "$(DEV_SHOWCASE_PREFIX_OUTPUT)" --engine-target "$(DEV_ENGINE_TARGET)"
 
 DEMO_SITE_ROOT := target/demo-site/root
 DEMO_SITE_PREFIX := target/demo-site/prefix

@@ -2,6 +2,8 @@
 
 ## Unreleased — next candidate (not in registry 0.1.0-rc1)
 
+- Repository Make preview targets now rebuild the real Akibiyori CLI after Rust renderer or embedded theme changes and preserve one front URL while a ready replacement starts. Installed CLI previews continue to watch authored runtime inputs only; the contributor supervisor is excluded from published packages.
+
 - Upgrade the live-preview watcher to notify 9.0.0 to avoid its previous macOS FSEvents shutdown purge and improve stream stop behavior while retaining the native backend.
 
 ### Added

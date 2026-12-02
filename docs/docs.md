@@ -28,7 +28,7 @@ The [demo hub](../demos/) assembles four separate public inputs. The Observatory
 
 ## Preview these project docs
 
-After [installing Akibiyori](install/), run this from the repository root. The command builds with the configured engines, starts a local server, and watches the declared runtime author inputs. Re-running it may reuse its matching preview-managed output; ordinary static build roots must be absent or empty. Changes to compiled renderer or theme resources require stopping the process, rebuilding the CLI, and rerunning `make serve-docs` to launch the new binary:
+From the repository root, this target runs the contributor supervisor: it watches the Rust renderer and embedded theme inputs, invokes Cargo to rebuild the real CLI, then switches the stable preview address after a replacement reports Ready. The CLI continues to watch authored runtime inputs. A failed candidate leaves the last good preview available. The helper uses separate development caches and marked output roots and is excluded from published packages; installed `akibiyori serve` remains a runtime-only watcher. Changes to the helper itself require restarting the Make command:
 
 ```sh
 make serve-docs

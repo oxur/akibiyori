@@ -567,7 +567,12 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         .expect("run system tar to list package");
     let tar_list = checked(tar_list, "tar -tzf package");
     let members = String::from_utf8(tar_list.stdout).expect("tar listing UTF-8");
-    for excluded in ["AGENTS.md", ".github/", "assets/images/drafts/"] {
+    for excluded in [
+        "AGENTS.md",
+        ".github/",
+        "assets/images/drafts/",
+        "tools/preview/",
+    ] {
         assert!(
             !members.lines().any(|member| member.contains(excluded)),
             "archive excludes {excluded}"

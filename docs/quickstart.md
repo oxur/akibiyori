@@ -62,7 +62,7 @@ From the repository root, build these docs with the default bundled engines:
 make serve-docs
 ```
 
-This target builds and serves the project docs with a separate marked preview root. Open <http://127.0.0.1:8000/docs/> and press Ctrl+C when finished. It watches the declared runtime author inputs; changes to Akibiyori's compiled-in renderer or theme assets require rebuilding the CLI.
+This target builds and serves the project docs through the repository contributor supervisor. Open the printed Ready URL and press Ctrl+C when finished. The supervisor uses the real Cargo build and Akibiyori CLI, keeping one front URL while it replaces the backend after Rust or embedded theme changes. Failed replacement builds keep the last good preview. Installed `akibiyori serve` continues to watch authored runtime inputs only; this Make behavior is repository tooling and is not included in the published package.
 
 To preview below a URL path such as `/akibiyori-docs/`, use:
 
@@ -105,7 +105,7 @@ make serve-demo-site
 make serve-demo-site-prefix
 ```
 
-The first prints a Ready URL ending in `/docs/`; the second uses `/akibiyori-docs/docs/`. The service watches the manifest and all owners' declared configs, contracts, pages, icons and theme inputs. A valid edit publishes the whole composition; a later invalid edit reports `BuildFailed` while the last complete site stays available. Stop either preview with Ctrl+C before starting the other, or set `PREVIEW_PORT` to use another port.
+The first prints a Ready URL ending in `/docs/`; the second uses `/akibiyori-docs/docs/`. The contributor supervisor watches compiled Rust/theme inputs and replaces the actual CLI behind one front URL; the CLI continues to watch the manifest and all owners' declared configs, contracts, pages, icons and theme inputs. A valid authored edit publishes the whole composition; a later invalid edit reports `BuildFailed` while the last complete site stays available. Stop either preview with Ctrl+C before starting the other, or set `PREVIEW_PORT` to use another port.
 
 The composed Theme picker offers eighteen profiles sorted alphabetically by displayed label. Pacific's labels correspond to the stable `pacific-day` and `pacific-night` IDs. It starts on Maple & Mist Light, and the saved Theme choice is shared by root members and separately by prefix members. The standalone `make docs` target builds Akibiyori Docs alone with its existing Fuma Dark default; standalone Botanist targets keep the Observatory's two-profile Botanist Night/Day Deploy pair and System mode.
 
