@@ -869,7 +869,8 @@ where
         message: error.to_string(),
         cleanup_confirmed: true,
     })?;
-    let mut child = match process::spawn_cli(options, executable, output.path()) {
+    let child_output = output.path().join("preview");
+    let mut child = match process::spawn_cli(options, executable, &child_output) {
         Ok(child) => child,
         Err(error) => {
             let cleanup_confirmed = error
