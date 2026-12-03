@@ -77,7 +77,7 @@ With a configured reference section, a single nonempty contract does not repeat 
 
 The first-party Planets, Kubernetes, Petstore, and Observatory demos configure the reference section and opt into `contract-accordion`, so the same generated hierarchy is available to standalone projects that set these options. Observatory has no source tags: its two operations appear together under the configured `untagged_label`. The strict upstream-comparison config at `examples/fumadocs-reference.json` omits `reference_sidebar` and keeps its authored manual navigation.
 
-## Optional showcase context
+<h2 id="optional-showcase-context">Optional showcase context</h2>
 
 A site normally builds with only its own local navigation and theme. The first-party demo hub opts into a shared Showcase context by passing a version-1 manifest and the current site ID together. The manifest lives at the repository root in `akibiyori-showcase.json`; each `config` path is resolved from the manifest's directory, while `mount` and `entry_route` describe that site's public URL. The consumer manifest names the Docs route, the OpenAPI category route, and four demo entries. Each route is included only when it is authored by the site named as its owner. Before writing output, the generator loads every named config through the ordinary strict config reader and checks that the selected current site's canonical config file and input root match the config being built.
 
