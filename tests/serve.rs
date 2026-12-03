@@ -3350,6 +3350,11 @@ fn pinned_retired_generation_survives_stalled_peer_and_cancel_joins_after_peer_c
     ))
     .with_assets(assets)
     .with_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let diagnostic_origin = Instant::now();
+    eprintln!(
+        "[linux-arm-rebuild] phase=initial-ready:start elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     let (service, events) = RunningPreview::start(options.clone());
     let ready = match events.recv_timeout(Duration::from_secs(90)) {
         Ok(event) => event,
@@ -3364,29 +3369,69 @@ fn pinned_retired_generation_survives_stalled_peer_and_cancel_joins_after_peer_c
         } => (address, site_root),
         _ => unreachable!(),
     };
+    eprintln!(
+        "[linux-arm-rebuild] phase=initial-ready:end elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
 
     let stalled = open_stalled_response(address, "/assets/large.bin");
+    eprintln!(
+        "[linux-arm-rebuild] phase=first-rebuild:start elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     fs::write(&page, "# First replacement while response is pinned\n")
         .expect("edit input during stalled response");
     wait_event(&events, |event| {
+        eprintln!(
+            "[linux-arm-rebuild] phase=first-rebuild:event elapsed={:?} event={event:?}",
+            diagnostic_origin.elapsed()
+        );
         matches!(event, PreviewEvent::Rebuilt { .. })
     });
+    eprintln!(
+        "[linux-arm-rebuild] phase=first-rebuild:end elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
+    eprintln!(
+        "[linux-arm-rebuild] phase=second-rebuild:start elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     fs::write(&page, "# Second replacement while response is pinned\n")
         .expect("edit input again during stalled response");
     wait_event(&events, |event| {
+        eprintln!(
+            "[linux-arm-rebuild] phase=second-rebuild:event elapsed={:?} event={event:?}",
+            diagnostic_origin.elapsed()
+        );
         matches!(event, PreviewEvent::Rebuilt { .. })
     });
+    eprintln!(
+        "[linux-arm-rebuild] phase=second-rebuild:end elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     assert!(
         initial_root.is_dir(),
         "request-pinned retired generation survives beyond current and previous heads"
     );
 
     drop(stalled);
+    eprintln!(
+        "[linux-arm-rebuild] phase=final-rebuild:start elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     fs::write(&page, "# Final replacement after peer closes\n")
         .expect("edit input after releasing stalled response");
     let latest = wait_event(&events, |event| {
+        eprintln!(
+            "[linux-arm-rebuild] phase=final-rebuild:event elapsed={:?} event={event:?}",
+            diagnostic_origin.elapsed()
+        );
         matches!(event, PreviewEvent::Rebuilt { .. })
     });
+    eprintln!(
+        "[linux-arm-rebuild] phase=final-rebuild:end elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     assert!(matches!(latest, PreviewEvent::Rebuilt { .. }));
     assert!(
         !initial_root.exists(),
@@ -3396,6 +3441,10 @@ fn pinned_retired_generation_survives_stalled_peer_and_cancel_joins_after_peer_c
     assert!(String::from_utf8_lossy(&latest_body).contains("Final replacement"));
 
     let cancel_peer = open_stalled_response(address, "/assets/large.bin");
+    eprintln!(
+        "[linux-arm-rebuild] phase=cancel-with-peer:start elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     service.control.cancel();
     let deadline = Instant::now() + Duration::from_secs(2);
     while !service
@@ -3415,12 +3464,32 @@ fn pinned_retired_generation_survives_stalled_peer_and_cancel_joins_after_peer_c
             .is_finished(),
         "shutdown waits for the active synchronous HTTP response"
     );
+    eprintln!(
+        "[linux-arm-rebuild] phase=cancel-with-peer:end elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     drop(cancel_peer);
+    eprintln!(
+        "[linux-arm-rebuild] phase=service-join:start elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     service
         .stop()
         .expect("service joins after the peer disconnects");
+    eprintln!(
+        "[linux-arm-rebuild] phase=service-join:end elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
 
+    eprintln!(
+        "[linux-arm-rebuild] phase=retry-start:start elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     let (retry, retry_events) = RunningPreview::start(options);
+    eprintln!(
+        "[linux-arm-rebuild] phase=retry-ready:start elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     let retried = match retry_events.recv_timeout(Duration::from_secs(90)) {
         Ok(event) => event,
         Err(error) => {
@@ -3433,7 +3502,19 @@ fn pinned_retired_generation_survives_stalled_peer_and_cancel_joins_after_peer_c
         }
     };
     assert!(matches!(retried, PreviewEvent::Ready { .. }));
+    eprintln!(
+        "[linux-arm-rebuild] phase=retry-ready:end elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
+    eprintln!(
+        "[linux-arm-rebuild] phase=retry-stop:start elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
     retry
         .stop()
         .expect("retry stops after proving lease release");
+    eprintln!(
+        "[linux-arm-rebuild] phase=retry-stop:end elapsed={:?}",
+        diagnostic_origin.elapsed()
+    );
 }

@@ -4,6 +4,12 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      linux_arm_rebuild_diagnostic:
+        description: Run one bounded Linux ARM service diagnostic (not release validation)
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -13,6 +19,7 @@ env:
 
 jobs:
   native:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.linux_arm_rebuild_diagnostic }}
     name: Native checks (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -223,6 +230,7 @@ jobs:
           retention-days: 7
 
   audit:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.linux_arm_rebuild_diagnostic }}
     name: RustSec dependency audit
     runs-on: ubuntu-24.04
     steps:
@@ -338,5 +346,30 @@ jobs:
         with:
           name: akibiyori-rustsec-evidence
           path: ${{ runner.temp }}/akibiyori-audit-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+
+  linux-arm-rebuild-diagnostic:
+    name: Linux ARM rebuild diagnostic (not release validation)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.linux_arm_rebuild_diagnostic }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - name: Check out diagnostic source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+
+      - name: Run bounded real service diagnostic
+        run: bash .github/diagnostics/linux-arm-rebuild.sh
+
+      - name: Upload diagnostic evidence
+        if: always()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-arm-rebuild-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/akibiyori-linux-arm-diagnostic/
           if-no-files-found: warn
           retention-days: 7
