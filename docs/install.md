@@ -93,6 +93,15 @@ This repository snapshot describes the command syntax; check the live registry l
 
 Copy the complete `examples/starter-site/` directory from the checkout or extracted package into a new directory outside the Akibiyori checkout. Follow the [consumer quick start](../quickstart/) from that copy. The default next-candidate build uses its bundled engines; `--cobalt` and `--pagefind` select installed external executables when desired.
 
+For a multi-owner site, provide a version-1 showcase manifest and use the whole-manifest commands:
+
+```sh
+akibiyori build-showcase --manifest showcase.json --output target/showcase
+akibiyori serve-showcase --manifest showcase.json --output target/showcase-preview
+```
+
+`build-showcase` builds and composes each owner through the installed package. `serve-showcase` keeps the complete composition available while watching the manifest and its current member inputs. See [showcase configuration](../configuration/#optional-showcase-context) for the manifest and public `build_showcase` library API.
+
 ## Contributor builds
 
 To work on Akibiyori itself, use the repository's real build recipes from the checkout. The [contributor quick start](../quickstart/) covers project Docs, Observatory, the four-demo showcase and the external Botanist walkthrough. For source-only deterministic generation, `akibiyori generate` writes Cobalt source without running either build engine. See [configuration](../configuration/) for inputs and [Build and maintain](../maintenance/) for output ownership.

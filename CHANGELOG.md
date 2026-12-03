@@ -5,6 +5,7 @@
 - Repository Make preview targets now rebuild the real Akibiyori CLI after Rust renderer or embedded theme changes and preserve one front URL while a ready replacement starts. Installed CLI previews continue to watch authored runtime inputs only; the contributor supervisor is excluded from published packages.
 
 - Upgrade the live-preview watcher to notify 9.0.0 to avoid its previous macOS FSEvents shutdown purge and improve stream stop behavior while retaining the native backend.
+- Update `url` to 2.5.9 to address RUSTSEC-2026-0592; Cargo resolves the required `form_urlencoded` 1.2.3 dependency.
 
 ### Added
 
@@ -16,6 +17,7 @@
 - Successful preview builds replace the served site as a complete generation; later invalid inputs keep the last successful site available for repair.
 - An optional preview asset directory can stage author-owned files without indexing arbitrary downloads.
 - Added `make serve-demo-site` and `make serve-demo-site-prefix` for root and `/akibiyori-docs` all-owner previews.
+- The extracted-package consumer now builds a whole showcase through the public Rust API and serves, edits, recovers and stops it through the installed CLI. It also checks the same archive with the supported nondefault feature selections.
 
 ### Updated
 

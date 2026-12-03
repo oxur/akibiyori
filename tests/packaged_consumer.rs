@@ -27,7 +27,8 @@ fn checked(output: Output, what: &str) -> Output {
 struct InstalledPreview {
     child: Option<Child>,
     lines: mpsc::Receiver<String>,
-    reader: Option<JoinHandle<()>>,
+    stderr_lines: mpsc::Receiver<String>,
+    readers: Vec<JoinHandle<()>>,
 }
 
 struct LibraryPreview {
@@ -136,24 +137,20 @@ impl InstalledPreview {
     fn start(mut command: Command) -> Self {
         let mut child = command
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("start installed preview CLI");
         let stdout = child.stdout.take().expect("capture preview stdout");
+        let stderr = child.stderr.take().expect("capture preview stderr");
         let (sender, lines) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            while reader.read_line(&mut line).is_ok_and(|count| count > 0) {
-                if sender.send(line.clone()).is_err() {
-                    break;
-                }
-                line.clear();
-            }
-        });
+        let stdout_reader = spawn_line_reader(stdout, sender);
+        let (stderr_sender, stderr_lines) = mpsc::channel();
+        let stderr_reader = spawn_line_reader(stderr, stderr_sender);
         Self {
             child: Some(child),
             lines,
-            reader: Some(reader),
+            stderr_lines,
+            readers: vec![stdout_reader, stderr_reader],
         }
     }
 
@@ -169,6 +166,49 @@ impl InstalledPreview {
         }
     }
 
+    fn wait_stderr_contains(&self, expected: &str) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = self
+                .stderr_lines
+                .recv_timeout(remaining)
+                .unwrap_or_else(|error| panic!("expected stderr containing {expected:?}: {error}"));
+            if line.contains(expected) {
+                return line;
+            }
+        }
+    }
+
+    fn wait_rebuilt_body(
+        &self,
+        url: &str,
+        route: &str,
+        expected_body: &str,
+        deadline: std::time::Instant,
+    ) -> (String, String) {
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for rebuilt {route}"
+            );
+            let line = self
+                .lines
+                .recv_timeout(remaining)
+                .unwrap_or_else(|error| panic!("expected a rebuilt preview event: {error}"));
+            if !line.starts_with("preview rebuilt:") {
+                continue;
+            }
+            let (headers, body) = installed_http_get(url, route);
+            if headers.starts_with("HTTP/1.1 200")
+                && String::from_utf8_lossy(&body).contains(expected_body)
+            {
+                return (line, headers);
+            }
+        }
+    }
+
     fn stop(mut self) {
         let child = self.child.as_mut().expect("preview child is present");
         let interrupt = Command::new("kill")
@@ -179,8 +219,10 @@ impl InstalledPreview {
         let status = child.wait().expect("wait for interrupted preview CLI");
         self.child.take();
         assert!(status.success(), "preview CLI exits cleanly after Ctrl-C");
-        if let Some(reader) = self.reader.take() {
-            reader.join().expect("stdout reader finishes");
+        for reader in self.readers.drain(..) {
+            reader
+                .join()
+                .expect("installed preview output reader finishes");
         }
     }
 }
@@ -191,10 +233,26 @@ impl Drop for InstalledPreview {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Some(reader) = self.reader.take() {
+        for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
     }
+}
+
+fn spawn_line_reader<R>(reader: R, sender: mpsc::Sender<String>) -> JoinHandle<()>
+where
+    R: std::io::Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|count| count > 0) {
+            if sender.send(line.clone()).is_err() {
+                break;
+            }
+            line.clear();
+        }
+    })
 }
 
 fn installed_http_get(url: &str, path: &str) -> (String, Vec<u8>) {
@@ -503,6 +561,78 @@ fn assert_emitted_notices_equal_source(emitted_root: &Path, package_source: &Pat
             "emitted notice matches packaged source: {emitted_relative}"
         );
     }
+}
+
+fn make_packaged_showcase(package_source: &Path, external: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let showcase_root = external.join("showcase");
+    let demo_root = showcase_root.join("sites/demo");
+    let docs_root = showcase_root.join("sites/docs");
+    copy_tree(&package_source.join("examples/starter-site"), &demo_root);
+    copy_tree(&package_source.join("examples/starter-site"), &docs_root);
+
+    let mut demo_config: Value = serde_json::from_slice(
+        &fs::read(demo_root.join("config.json")).expect("read copied demo configuration"),
+    )
+    .expect("parse copied demo configuration");
+    demo_config["title"] = json!("External Demo");
+    fs::write(
+        demo_root.join("config.json"),
+        serde_json::to_vec_pretty(&demo_config).expect("serialize demo configuration"),
+    )
+    .expect("write demo configuration");
+
+    let docs_config_path = docs_root.join("config.json");
+    let mut docs_config: Value = serde_json::from_slice(
+        &fs::read(&docs_config_path).expect("read copied Docs configuration"),
+    )
+    .expect("parse copied Docs configuration");
+    docs_config["title"] = json!("External Manual");
+    docs_config["pages"][0]["title"] = json!("External Manual");
+    docs_config["pages"][0]["route"] = json!("/docs/");
+    docs_config["brand_icon"] = json!("assets/icons/brand.png");
+    fs::create_dir_all(docs_root.join("assets/icons")).expect("create Docs icon directory");
+    fs::copy(
+        package_source.join("assets/icons/leaves-x64.png"),
+        docs_root.join("assets/icons/brand.png"),
+    )
+    .expect("copy packaged public PNG brand icon");
+    fs::write(
+        &docs_config_path,
+        serde_json::to_vec_pretty(&docs_config).expect("serialize Docs configuration"),
+    )
+    .expect("write Docs configuration");
+
+    let manifest_path = showcase_root.join("showcase.json");
+    let manifest = json!({
+        "version": 1,
+        "docs": {"site": "docs", "route": "/docs/", "label": "Manual"},
+        "sites": [
+            {
+                "id": "demo",
+                "label": "Demo API",
+                "config": "sites/demo/config.json",
+                "mount": "/api",
+                "entry_route": "/reference/"
+            },
+            {
+                "id": "docs",
+                "label": "Manual",
+                "config": "sites/docs/config.json",
+                "mount": "/manual",
+                "entry_route": "/docs/"
+            }
+        ]
+    });
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).expect("serialize external showcase manifest"),
+    )
+    .expect("write external showcase manifest");
+    (
+        manifest_path,
+        docs_config_path,
+        docs_root.join("content/index.md"),
+    )
 }
 
 #[test]
@@ -1108,6 +1238,12 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
     }
     assert_emitted_notices_equal_source(&all_families_source, &package_source);
 
+    let (showcase_manifest, showcase_docs_config, showcase_docs_index) =
+        make_packaged_showcase(&package_source, &external);
+    let showcase_docs_config_bytes =
+        fs::read(&showcase_docs_config).expect("preserve external Docs configuration");
+    let showcase_library_output = external.join("target/showcase-library-build");
+
     let library_consumer = run_root.join("library-consumer");
     fs::create_dir_all(library_consumer.join("src")).unwrap();
     let package_path = package_source
@@ -1132,6 +1268,19 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
         library_consumer.join("src/preview.rs"),
     )
     .expect("copy the public API preview consumer into its external crate");
+    let library_manifest = library_consumer.join("Cargo.toml");
+    let mut library_manifest_text =
+        fs::read_to_string(&library_manifest).expect("read external consumer manifest");
+    library_manifest_text = library_manifest_text.replace(
+        "[dependencies]",
+        "[[bin]]\nname = \"packaged-showcase-consumer\"\npath = \"src/showcase.rs\"\n\n[dependencies]",
+    );
+    fs::write(&library_manifest, library_manifest_text).expect("enable showcase consumer bin");
+    fs::copy(
+        manifest_dir.join("tests/fixtures/packaged_showcase.rs"),
+        library_consumer.join("src/showcase.rs"),
+    )
+    .expect("copy the external ShowcaseBuildOptions consumer");
     checked(
         Command::new(cargo())
             .args(["generate-lockfile", "--offline"])
@@ -1181,6 +1330,44 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
     assert!(library_consumer.join("Cargo.lock").is_file());
     let (library_source_files, library_source_bytes) = inventory(&library_output);
     assert!(library_source_files >= 20);
+
+    let showcase_build = checked(
+        Command::new(cargo())
+            .args([
+                "run",
+                "--locked",
+                "--offline",
+                "--bin",
+                "packaged-showcase-consumer",
+                "--",
+            ])
+            .arg(&showcase_manifest)
+            .arg(&showcase_library_output)
+            .current_dir(&library_consumer)
+            .env(
+                "CARGO_TARGET_DIR",
+                artifact_namespace.join("library-consumer"),
+            )
+            .output()
+            .expect("run actual external showcase library consumer"),
+        "external ShowcaseBuildOptions consumer",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&showcase_build.stdout).trim(),
+        showcase_library_output.join("site").to_string_lossy()
+    );
+    assert!(
+        showcase_library_output
+            .join("site/api/reference/index.html")
+            .is_file(),
+        "external library build composes the first Demo owner"
+    );
+    assert!(
+        showcase_library_output
+            .join("site/manual/docs/index.html")
+            .is_file(),
+        "external library build composes the second Docs owner"
+    );
 
     let preview_target = artifact_namespace.join("library-consumer");
     let preview_build = Command::new(cargo())
@@ -1270,6 +1457,163 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
     let moved_source = extract_root.join(format!("{package_stem}-unavailable"));
     fs::rename(&package_source, &moved_source)
         .expect("move only test-owned extracted package tree");
+    let showcase_preview_output = external.join("target/installed-showcase-preview");
+    let mut showcase_command = Command::new("akibiyori");
+    showcase_command
+        .args(["serve-showcase", "--manifest"])
+        .arg(&showcase_manifest)
+        .args(["--output"])
+        .arg(&showcase_preview_output)
+        .args([
+            "--base-path",
+            "/package-showcase",
+            "--showcase-expected-sites",
+            "demo,docs",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ])
+        .env("PATH", &cli_path)
+        .env_remove("AKIBIYORI_COBALT")
+        .env_remove("AKIBIYORI_PAGEFIND")
+        .env_remove("COBALT")
+        .env_remove("PAGEFIND")
+        .env_remove("PAGEFIND_UNSTABLE_INDEX_CHUNK_SIZE")
+        .current_dir(&external);
+    let showcase_preview = InstalledPreview::start(showcase_command);
+    let showcase_url = showcase_preview.ready_url();
+    assert!(
+        showcase_url.ends_with("/package-showcase/manual/docs/"),
+        "installed showcase Ready uses the non-first Docs owner route: {showcase_url}"
+    );
+    let docs_path = "/package-showcase/manual/docs/";
+    let (docs_headers, docs_body) = installed_http_get(&showcase_url, docs_path);
+    assert!(docs_headers.starts_with("HTTP/1.1 200"), "{docs_headers}");
+    assert!(String::from_utf8_lossy(&docs_body).contains("External Manual"));
+    let (demo_headers, demo_body) =
+        installed_http_get(&showcase_url, "/package-showcase/api/reference/");
+    assert!(demo_headers.starts_with("HTTP/1.1 200"), "{demo_headers}");
+    assert!(String::from_utf8_lossy(&demo_body).contains("Weather"));
+    let (icon_headers, icon_body) =
+        installed_http_get(&showcase_url, "/package-showcase/manual/icons/brand.png");
+    assert!(icon_headers.starts_with("HTTP/1.1 200"), "{icon_headers}");
+    assert!(icon_body.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let (search_headers, search_body) = installed_http_get(
+        &showcase_url,
+        "/package-showcase/manual/pagefind/pagefind-entry.json",
+    );
+    assert!(
+        search_headers.starts_with("HTTP/1.1 200"),
+        "{search_headers}"
+    );
+    assert!(
+        !search_body.is_empty(),
+        "composed Docs search index is served"
+    );
+
+    fs::write(
+        &showcase_docs_index,
+        "# External Manual\n\nInitial delivered-preview marker.\n",
+    )
+    .expect("edit authored Docs page in external showcase");
+    let (initial_rebuild, edited_headers) = showcase_preview.wait_rebuilt_body(
+        &showcase_url,
+        docs_path,
+        "Initial delivered-preview marker",
+        std::time::Instant::now() + Duration::from_secs(120),
+    );
+    assert!(
+        edited_headers.starts_with("HTTP/1.1 200"),
+        "{edited_headers}"
+    );
+
+    fs::write(&showcase_docs_config, b"{ invalid authored configuration")
+        .expect("write invalid real member configuration");
+    let build_failed = showcase_preview.wait_stderr_contains("preview build failed:");
+    assert!(
+        build_failed.contains("config.json") || build_failed.contains("JSON"),
+        "processed configuration failure identifies the authored input: {build_failed}"
+    );
+    let (last_good_headers, last_good_body) = installed_http_get(&showcase_url, docs_path);
+    assert!(
+        last_good_headers.starts_with("HTTP/1.1 200"),
+        "{last_good_headers}"
+    );
+    assert!(String::from_utf8_lossy(&last_good_body).contains("Initial delivered-preview marker"));
+
+    fs::write(&showcase_docs_config, &showcase_docs_config_bytes)
+        .expect("repair external Docs configuration");
+    fs::write(
+        &showcase_docs_index,
+        "# External Manual\n\nRepaired delivered-preview marker.\n",
+    )
+    .expect("author repaired Docs page content");
+    let (repair_rebuild, repaired_headers) = showcase_preview.wait_rebuilt_body(
+        &showcase_url,
+        docs_path,
+        "Repaired delivered-preview marker",
+        std::time::Instant::now() + Duration::from_secs(120),
+    );
+    assert!(
+        repaired_headers.starts_with("HTTP/1.1 200"),
+        "{repaired_headers}"
+    );
+    showcase_preview.stop();
+
+    let feature_cache = artifact_namespace.join("feature-matrix");
+    for (name, feature_args) in [
+        ("no-default", vec!["--no-default-features"]),
+        (
+            "bundled-only",
+            vec!["--no-default-features", "--features", "bundled-build"],
+        ),
+        (
+            "live-only",
+            vec!["--no-default-features", "--features", "live-preview"],
+        ),
+    ] {
+        let output = Command::new(cargo())
+            .args([
+                "check",
+                "--locked",
+                "--offline",
+                "--all-targets",
+                "--manifest-path",
+            ])
+            .arg(moved_source.join("Cargo.toml"))
+            .args(&feature_args)
+            .env("CARGO_TARGET_DIR", feature_cache.join(name))
+            .current_dir(&external)
+            .output()
+            .unwrap_or_else(|error| panic!("check packaged {name} feature surface: {error}"));
+        checked(output, &format!("packaged {name} feature check"));
+    }
+    let no_default_tests = Command::new(cargo())
+        .args([
+            "test",
+            "--locked",
+            "--offline",
+            "--lib",
+            "--no-default-features",
+            "--manifest-path",
+        ])
+        .arg(moved_source.join("Cargo.toml"))
+        .env(
+            "CARGO_TARGET_DIR",
+            feature_cache.join("no-default-lib-tests"),
+        )
+        .current_dir(&external)
+        .output()
+        .expect("run no-default library tests from extracted package");
+    let no_default_tests = checked(no_default_tests, "packaged no-default library tests");
+    let no_default_test_summary = String::from_utf8_lossy(&no_default_tests.stdout)
+        .lines()
+        .filter(|line| line.starts_with("test result:"))
+        .last()
+        .unwrap_or("test result output was not emitted")
+        .to_owned();
+
     let mut library_previews = Vec::new();
     let empty_tool_path = external.join("empty-native-tool-path");
     fs::create_dir_all(&empty_tool_path).expect("create owned empty native-tool PATH");
@@ -1482,6 +1826,40 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
             "external_consumer_outside_extracted_package": !external_real.starts_with(&package_source_real),
             "external_library_preview": library_previews,
             "external_engine_live_preview": external_previews,
+            "external_showcase": {
+                "manifest": showcase_manifest,
+                "manifest_sha256": sha256(&showcase_manifest),
+                "library_build_output": showcase_library_output,
+                "installed_preview_output": showcase_preview_output,
+                "docs_config": showcase_docs_config,
+                "docs_config_sha256": sha256(&showcase_docs_config),
+                "docs_entry_route": "/manual/docs/",
+                "base_path": "/package-showcase",
+                "ready_url": showcase_url,
+                "requested_routes": [
+                    "/package-showcase/manual/docs/",
+                    "/package-showcase/api/reference/",
+                    "/package-showcase/manual/icons/brand.png",
+                    "/package-showcase/manual/pagefind/pagefind-entry.json"
+                ],
+                "owners_in_manifest_order": [
+                    {"id": "demo", "mount": "/api"},
+                    {"id": "docs", "mount": "/manual"}
+                ],
+                "invalid_config_failure_line": build_failed,
+                "initial_edit_rebuild_event": initial_rebuild,
+                "repair_rebuild_event": repair_rebuild,
+                "real_pagefind_index_served": true,
+                "processed_build_failed_before_last_good_check": true,
+                "repaired_authored_content_served": true,
+                "interrupt_exit_and_reap": true,
+            },
+            "feature_matrix": {
+                "archive_sha256": archive_sha256,
+                "target_root": feature_cache,
+                "nondefault_all_target_checks": ["no-default", "bundled-only", "live-only"],
+                "no_default_library_tests": no_default_test_summary,
+            },
             "build_inventories": build_inventories,
             "all_families_source": all_families_source,
             "all_families_source_inventory": inventory(&all_families_source),

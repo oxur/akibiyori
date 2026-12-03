@@ -163,7 +163,7 @@ jobs:
             cat "$evidence/$name.log"
             return 0
           }
-          run_gate make-check make check
+          run_gate make-check make check TEST_OUTPUT=--nocapture
           run_gate make-example make example
           run_gate make-example-prefix make example-prefix
           run_gate make-docs make docs
@@ -183,27 +183,18 @@ jobs:
           set -euo pipefail
           evidence="$RUNNER_TEMP/akibiyori-evidence"
           mkdir -p "$evidence"
-          set +e
-          make package-check > "$evidence/package-check.log" 2>&1
-          status=$?
-          set -e
-          printf '%s\n' "$status" > "$evidence/package-check.exit-code"
-          cat "$evidence/package-check.log"
-          receipt=$(sed -n 's/^packaged-consumer-receipt: //p' "$evidence/package-check.log" | tail -n 1)
-          if [ "$status" -eq 0 ]; then
-            test -n "$receipt"
-            test -f "$receipt"
-            archive=$(jq -er '.frozen_archive' "$receipt")
-            binary=$(jq -er '.installed_binary' "$receipt")
-            test -f "$archive"
-            test -f "$binary"
-            cp "$receipt" "$evidence/package-consumer-receipt.json"
-            archive_name=$(basename "$archive")
-            test -n "$archive_name"
-            cp "$archive" "$evidence/$archive_name"
-            cp "$binary" "$evidence/akibiyori-installed"
-          fi
-          exit "$status"
+          receipt=$(sed -n 's/^packaged-consumer-receipt: //p' "$evidence/make-check.log" | tail -n 1)
+          test -n "$receipt"
+          test -f "$receipt"
+          archive=$(jq -er '.frozen_archive' "$receipt")
+          binary=$(jq -er '.installed_binary' "$receipt")
+          test -f "$archive"
+          test -f "$binary"
+          cp "$receipt" "$evidence/package-consumer-receipt.json"
+          archive_name=$(basename "$archive")
+          test -n "$archive_name"
+          cp "$archive" "$evidence/$archive_name"
+          cp "$binary" "$evidence/akibiyori-installed"
 
       - name: Capture native outcomes
         if: always()
@@ -281,7 +272,7 @@ jobs:
         run: |
           evidence="$RUNNER_TEMP/akibiyori-audit-evidence"
           set +e
-          cargo install cargo-audit --version 0.23.0 --locked --root "$RUNNER_TEMP/cargo-audit-root" > "$evidence/audit-install.log" 2>&1
+          CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-audit-target" cargo install cargo-audit --version 0.23.0 --locked --root "$RUNNER_TEMP/cargo-audit-root" > "$evidence/audit-install.log" 2>&1
           status=$?
           set -e
           printf '%s\n' "$status" > "$evidence/audit-install.exit-code"
@@ -295,17 +286,36 @@ jobs:
           set -euo pipefail
           evidence="$RUNNER_TEMP/akibiyori-audit-evidence"
           mkdir -p "$evidence"
+          "$RUNNER_TEMP/cargo-audit-root/bin/cargo-audit" --version > "$evidence/audit-version.txt"
+          "$RUNNER_TEMP/cargo-audit-root/bin/cargo-audit" audit --help > "$evidence/audit-help.txt"
           git rev-parse HEAD > "$evidence/source-commit.txt"
+          audit_db="$RUNNER_TEMP/akibiyori-rustsec-db"
+          audit_cargo_home="$RUNNER_TEMP/akibiyori-audit-cargo-home"
+          mkdir -p "$audit_cargo_home"
+          test ! -e "$GITHUB_WORKSPACE/.cargo/audit.toml"
+          test ! -e "$audit_cargo_home/audit.toml"
+          printf 'repository=.cargo/audit.toml absent\neffective CARGO_HOME/audit.toml absent\n' > "$evidence/audit-config.txt"
+          shasum -a 256 Cargo.lock tools/preview/Cargo.lock > "$evidence/lockfile-sha256.txt"
           {
             "$RUNNER_TEMP/cargo-audit-root/bin/cargo-audit" --version
             shasum -a 256 "$RUNNER_TEMP/cargo-audit-root/bin/cargo-audit"
           } > "$evidence/tool-version.txt"
           set +e
-          "$RUNNER_TEMP/cargo-audit-root/bin/cargo-audit" audit --file Cargo.lock --format json > "$evidence/rustsec-audit.json" 2> "$evidence/rustsec-audit.stderr"
+          CARGO_HOME="$audit_cargo_home" "$RUNNER_TEMP/cargo-audit-root/bin/cargo-audit" audit --file Cargo.lock --format json --db "$audit_db" > "$evidence/rustsec-audit.json" 2> "$evidence/rustsec-audit.stderr"
           status=$?
           set -e
           printf '%s\n' "$status" > "$evidence/rustsec-audit.exit-code"
-          exit "$status"
+          db_commit=$(git -C "$audit_db" rev-parse HEAD)
+          printf '%s\n' "$db_commit" > "$evidence/rustsec-db-commit.txt"
+          set +e
+          CARGO_HOME="$audit_cargo_home" "$RUNNER_TEMP/cargo-audit-root/bin/cargo-audit" audit --file tools/preview/Cargo.lock --format json --db "$audit_db" --no-fetch > "$evidence/preview-rustsec-audit.json" 2> "$evidence/preview-rustsec-audit.stderr"
+          preview_status=$?
+          set -e
+          printf '%s\n' "$preview_status" > "$evidence/preview-rustsec-audit.exit-code"
+          db_commit_after=$(git -C "$audit_db" rev-parse HEAD)
+          printf '%s\n' "$db_commit_after" > "$evidence/rustsec-db-commit-after.txt"
+          test "$db_commit_after" = "$db_commit"
+          if [ "$status" -ne 0 ] || [ "$preview_status" -ne 0 ]; then exit 1; fi
 
       - name: Capture audit outcomes
         if: always()

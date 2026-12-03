@@ -37,7 +37,7 @@ tokio = {
     features = ["rt-multi-thread", "fs", "time", "macros", "sync", "io-util"],
     optional = true,
 }
-url = "=2.5.8"
+url = "=2.5.9"
 yaml-rust2 = "=0.13.0"
 
 [features]

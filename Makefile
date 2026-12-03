@@ -6,6 +6,7 @@ DEV_ENGINE_TARGET ?= target/development/engine
 COBALT ?=
 PAGEFIND ?=
 TEST_THREADS ?= 1
+TEST_OUTPUT ?=
 EXAMPLE_ROOT := examples/observatory
 EXAMPLE_OUTPUT := target/example/observatory-build
 EXAMPLE_MARKER := target/example/observatory-build.owned
@@ -114,7 +115,7 @@ check:
 	$(CARGO) fmt --manifest-path tools/preview/Cargo.toml --all -- --check
 	$(CARGO) check --locked
 	$(CARGO) clippy --locked --all-targets -- -D warnings
-	COBALT="$(COBALT)" PAGEFIND="$(PAGEFIND)" $(CARGO) test --locked -- --test-threads="$(TEST_THREADS)"
+	COBALT="$(COBALT)" PAGEFIND="$(PAGEFIND)" $(CARGO) test --locked -- --test-threads="$(TEST_THREADS)" $(TEST_OUTPUT)
 	$(CARGO) check --locked --manifest-path tools/preview/Cargo.toml --target-dir "$(DEV_SUPERVISOR_TARGET)"
 	$(CARGO) clippy --locked --all-targets --manifest-path tools/preview/Cargo.toml --target-dir "$(DEV_SUPERVISOR_TARGET)" -- -D warnings
 	COBALT="$(COBALT)" PAGEFIND="$(PAGEFIND)" DEV_ENGINE_TARGET="$(DEV_ENGINE_TARGET)" $(CARGO) test --locked --manifest-path tools/preview/Cargo.toml --target-dir "$(DEV_SUPERVISOR_TARGET)" -- --test-threads="$(TEST_THREADS)"

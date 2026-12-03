@@ -15,6 +15,17 @@ The starter contains `config.json`, `contracts/weather.json`, `content/index.md`
 
 `serve` runs the complete build and keeps the local site available while it watches the declared author inputs. `--assets assets` selects this dedicated real asset directory relative to the caller's working directory and binds it to its physical location when the preview starts. It merges noncolliding image and CSV files into served `assets/` on each successful build. Open <http://127.0.0.1:8000/> and follow the guide's image and CSV download links. A successful edit publishes a complete new site; an invalid edit reports an error while the last successful site stays available. If a parent symlink for `assets` is redirected to a different directory, the preview reports a build failure and keeps serving the last good site. Restore the original physical path to recover, or stop and restart the preview to select another assets directory. The output path is also bound to its OS-resolved physical location before ownership state is created; path segments after a symlink follow normal operating-system resolution. `--no-watch` still builds and serves the initial site. Stop the service with Ctrl+C. Compiled renderer or theme changes require stopping the running service, rebuilding the CLI, and starting it again.
 
+### Build a complete showcase
+
+When one manifest owns multiple sites, use `build-showcase` or `serve-showcase` to build every owner and compose the result. The package exposes the same build through `ShowcaseBuildOptions` and `build_showcase` for Rust callers. The Docs owner and route determine the Ready URL; each site's mount remains part of its public path.
+
+```sh
+akibiyori build-showcase --manifest showcase.json --output target/showcase
+akibiyori serve-showcase --manifest showcase.json --output target/showcase-preview
+```
+
+The preview watches the manifest and current owners' declared inputs. An invalid edit reports a build error and leaves the last complete composition available while the input is repaired. Whole-showcase serving uses each member's declared brand icon, icon pack or theme assets; the separate `serve --assets` option is for a standalone project. See [showcase configuration](../configuration/#optional-showcase-context) for ownership and Rust options.
+
 ### Build below a URL prefix
 
 For a site hosted below `/weather-docs/`, start a separate preview with its own output root:
