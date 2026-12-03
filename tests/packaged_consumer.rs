@@ -1609,8 +1609,7 @@ fn packaged_archive_installs_and_serves_an_external_consumer() {
     let no_default_tests = checked(no_default_tests, "packaged no-default library tests");
     let no_default_test_summary = String::from_utf8_lossy(&no_default_tests.stdout)
         .lines()
-        .filter(|line| line.starts_with("test result:"))
-        .last()
+        .rfind(|line| line.starts_with("test result:"))
         .unwrap_or("test result output was not emitted")
         .to_owned();
 
