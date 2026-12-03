@@ -6,6 +6,7 @@
 
 - Upgrade the live-preview watcher to notify 9.0.0 to avoid its previous macOS FSEvents shutdown purge and improve stream stop behavior while retaining the native backend.
 - Update `url` to 2.5.9 to address RUSTSEC-2026-0592; Cargo resolves the required `form_urlencoded` 1.2.3 dependency.
+- Update the transitive `pin-project-lite` lock entry to 0.2.19, the current unyanked release, so the extracted package's offline consumer lockfile generation can resolve.
 
 ### Added
 
