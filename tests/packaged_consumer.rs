@@ -589,6 +589,8 @@ fn make_packaged_showcase(package_source: &Path, external: &Path) -> (PathBuf, P
     docs_config["title"] = json!("External Manual");
     docs_config["pages"][0]["title"] = json!("External Manual");
     docs_config["pages"][0]["route"] = json!("/docs/");
+    docs_config["sidebar_groups"][0]["links"][0]["href"] = json!("/docs/");
+    docs_config["sidebar_sections"][0]["href"] = json!("/docs/");
     docs_config["brand_icon"] = json!("assets/icons/brand.png");
     fs::create_dir_all(docs_root.join("assets/icons")).expect("create Docs icon directory");
     fs::copy(
@@ -601,18 +603,27 @@ fn make_packaged_showcase(package_source: &Path, external: &Path) -> (PathBuf, P
         serde_json::to_vec_pretty(&docs_config).expect("serialize Docs configuration"),
     )
     .expect("write Docs configuration");
+    fs::write(
+        docs_root.join("content/index.md"),
+        "# External Manual\n\nStart with the [reading guide](/guide/reading-a-reading/) or the [API reference](/reference/).\n",
+    )
+    .expect("write Docs content with valid absolute routes");
 
     let manifest_path = showcase_root.join("showcase.json");
     let manifest = json!({
         "version": 1,
         "docs": {"site": "docs", "route": "/docs/", "label": "Manual"},
+        "categories": [
+            {"id": "demos", "label": "Demonstrations", "site": "demo", "route": "/reference/"}
+        ],
         "sites": [
             {
                 "id": "demo",
                 "label": "Demo API",
                 "config": "sites/demo/config.json",
                 "mount": "/api",
-                "entry_route": "/reference/"
+                "entry_route": "/reference/",
+                "category": "demos"
             },
             {
                 "id": "docs",
