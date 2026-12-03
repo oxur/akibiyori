@@ -52,3 +52,10 @@ tempfile = "3.27.0"
 [[bin]]
 name = "akibiyori"
 path = "src/main.rs"
+
+# Optimize only SHA-256 dependency work in development and test builds.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3
